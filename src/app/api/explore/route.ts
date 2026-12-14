@@ -1,0 +1,25 @@
+import { prisma } from '@/lib/db';
+import { requireUser } from '@/lib/auth';
+
+/** Explore gallery: curated, trusted templates. */
+export async function GET(req: Request) {
+  const guard = await requireUser(req);
+  if ('response' in guard) return guard.response;
+  const url = new URL(req.url);
+  const category = url.searchParams.get('category') ?? '';
+  const q = url.searchParams.get('q') ?? '';
+
+  const templates = await prisma.artifact.findMany({
+    where: {
+      isTemplate: true,
+      ...(category ? { category } : {}),
+      ...(q ? { title: { contains: q } } : {}),
+    },
+    orderBy: [{ category: 'asc' }, { createdAt: 'asc' }],
+    select: { id: true, title: true, description: true, type: true, category: true, updatedAt: true },
+  });
+
+  const categories = Array.from(new Set((await prisma.artifact.findMany({ where: { isTemplate: true }, select: { category: true } })).map((t) => t.category).filter(Boolean))) as string[];
+
+  return Response.json({ templates, categories });
+}

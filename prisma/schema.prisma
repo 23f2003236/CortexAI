@@ -1,0 +1,412 @@
+// CORTEX 5+ — relational data model
+// SQLite for local dev (file:../.data/cortex.db). Prisma manages migrations.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                 String        @id @default(cuid())
+  email              String        @unique
+  name               String
+  passwordHash       String
+  customInstructions String?
+  memoryEnabled      Boolean       @default(true)
+  appearance         String        @default("midnight") // midnight | dark | light | system
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  sessions             Session[]
+  passwordResetTokens  PasswordResetToken[]
+  conversations        Conversation[]
+  attachments          Attachment[]
+  projects             Project[]
+  projectFiles         ProjectFile[]
+  artifacts            Artifact[]
+  memories             Memory[]
+  usageRecords         UsageRecord[]
+  feedbacks            Feedback[]
+  assistants           Assistant[]
+  scheduledTasks       ScheduledTask[]
+  connectors           Connector[]
+}
+
+model Session {
+  id        String   @id // sha256 hash of the opaque session token
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userAgent String?
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+
+  @@index([userId])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model Conversation {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId String?
+  project   Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  title     String   @default("New conversation")
+  model     String?
+  effort    String?
+  pinned    Boolean  @default(false)
+  archived  Boolean  @default(false)
+  summary   String?  // rolling summary of older transcript
+  summaryMessageId String? // last message covered by summary
+  summaryUpdatedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages     ConversationMessage[]
+  attachments  Attachment[]
+  artifacts    Artifact[]
+  researches   ResearchSession[]
+  assistantId  String?
+  assistant    Assistant? @relation(fields: [assistantId], references: [id], onDelete: SetNull)
+  branches     ConversationBranch[]
+  shares       ConversationShare[]
+
+  @@index([userId, updatedAt])
+  @@index([projectId])
+  @@index([assistantId])
+}
+
+model ConversationMessage {
+  id             String    @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String // user | assistant
+  content        String
+  thinking       String? // provider reasoning summary when returned
+  model          String?
+  effort         String?
+  stopped        Boolean   @default(false)
+  error          String?
+  meta           String?   // JSON: batches, processing notes, timings
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  revisions   MessageRevision[]
+  attachments Attachment[]
+  searchQuery WebSearchQuery?
+  sources     WebSearchSource[]
+  feedback    Feedback?
+  research    ResearchSession?
+
+  @@index([conversationId, createdAt])
+}
+
+model MessageRevision {
+  id        String   @id @default(cuid())
+  messageId String
+  message   ConversationMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  content   String
+  createdAt DateTime @default(now())
+
+  @@index([messageId])
+}
+
+model Attachment {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  messageId      String?
+  message        ConversationMessage? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  kind           String   // image | document
+  fileName       String
+  mimeType       String
+  size           Int
+  storagePath    String
+  thumbnailPath  String?
+  width          Int?
+  height         Int?
+  textContent    String?  // extracted text for document attachments
+  status         String   @default("ready") // processing | ready | error
+  error          String?
+  createdAt      DateTime @default(now())
+
+  @@index([userId])
+  @@index([conversationId])
+}
+
+model WebSearchQuery {
+  id        String   @id @default(cuid())
+  messageId String   @unique
+  message   ConversationMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  query     String
+  // (unique messageId gives the 1:1 relation)
+  createdAt DateTime @default(now())
+}
+
+model WebSearchSource {
+  id        String   @id @default(cuid())
+  messageId String
+  message   ConversationMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  url       String
+  title     String
+  snippet   String
+  hostName  String
+  date      String?
+  rank      Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([messageId])
+}
+
+model ResearchSession {
+  id             String   @id @default(cuid())
+  userId         String
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  messageId      String? @unique
+  message        ConversationMessage? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  query          String
+  status         String   @default("running") // running | done | cancelled | error
+  steps          String?  // JSON step log
+  startedAt      DateTime @default(now())
+  finishedAt     DateTime?
+}
+
+model Project {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name         String
+  description  String?
+  icon         String   @default("folder")
+  instructions String?
+  archived     Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  conversations Conversation[]
+  files         ProjectFile[]
+  artifacts     Artifact[]
+}
+
+model ProjectFile {
+  id         String   @id @default(cuid())
+  projectId  String
+  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fileName   String
+  mimeType   String
+  size       Int
+  storagePath String
+  charCount  Int      @default(0)
+  chunkCount Int      @default(0)
+  status     String   @default("processing") // processing | ready | error
+  error      String?
+  createdAt  DateTime @default(now())
+
+  chunks ProjectChunk[]
+
+  @@index([projectId])
+}
+
+model ProjectChunk {
+  id        String @id @default(cuid())
+  fileId    String
+  file      ProjectFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  projectId String
+  idx       Int
+  text      String
+
+  @@index([projectId])
+}
+
+model Artifact {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  projectId      String?
+  project        Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  title          String
+  description    String?
+  type           String   // html | react | markdown | svg | code | mermaid
+  currentVersion Int      @default(1)
+  category       String?
+  isTemplate     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  versions ArtifactVersion[]
+  shares   ShareToken[]
+
+  @@index([userId, updatedAt])
+}
+
+model ArtifactVersion {
+  id         String   @id @default(cuid())
+  artifactId String
+  artifact   Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  version    Int
+  title      String
+  content    String
+  note       String?
+  createdAt  DateTime @default(now())
+
+  @@unique([artifactId, version])
+}
+
+model ShareToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique // sha256 of public token
+  artifactId String
+  artifact  Artifact  @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  createdBy String
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([artifactId])
+}
+
+model Memory {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  content   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model UsageRecord {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      String   // chat | vision | search | research | tts | asr
+  model     String?
+  tokensIn  Int?
+  tokensOut Int?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model Feedback {
+  id        String   @id @default(cuid())
+  messageId String   @unique
+  message   ConversationMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  value     String   // up | down
+  note      String?
+  createdAt DateTime @default(now())
+}
+
+/// Custom assistants (system prompt + model defaults + starter prompts).
+model Assistant {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  emoji       String   @default("✨")
+  model       String?
+  effort      String?
+  systemPrompt String
+  webSearch   Boolean  @default(false)
+  starters    String?  // JSON string[]
+  isPublic    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  conversations Conversation[]
+
+  @@index([userId, updatedAt])
+  @@index([isPublic])
+}
+
+/// Snapshot of a conversation before an edit/regenerate, so the user can switch
+/// between answer versions or fork from an earlier point.
+model ConversationBranch {
+  id             String   @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  name           String
+  snapshot       String   // JSON serialised transcript
+  createdAt      DateTime @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
+/// Public read-only conversation sharing (separate from artifact sharing).
+model ConversationShare {
+  id             String   @id @default(cuid())
+  tokenHash      String   @unique
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  createdBy      String
+  revokedAt      DateTime?
+  createdAt      DateTime @default(now())
+
+  @@index([conversationId])
+}
+
+/// Recurring prompts executed by the in-process scheduler.
+model ScheduledTask {
+  id                 String   @id @default(cuid())
+  userId             String
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name               String
+  prompt             String
+  model              String?
+  effort             String?
+  webSearch          Boolean  @default(false)
+  frequency          String   @default("daily") // once | daily | weekly
+  timeOfDay          String   @default("08:00") // HH:MM local server time
+  enabled            Boolean  @default(true)
+  nextRunAt          DateTime
+  lastRunAt          DateTime?
+  lastConversationId String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([userId, nextRunAt])
+  @@index([enabled, nextRunAt])
+}
+
+/// External tools/connectors. GitHub repositories and webhooks are supported
+/// natively; MCP entries use JSON-RPC over HTTP.
+model Connector {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  type      String   // github | webhook | mcp
+  url       String
+  token     String?  // encrypted-at-rest is deployment-specific; never returned to clients
+  config    String?  // JSON
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, updatedAt])
+}
+
