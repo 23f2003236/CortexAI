@@ -183,9 +183,27 @@ Browser-level checks (Playwright-class via agent-browser): registration → work
 6. **Voice mode** — speech-to-text dictation runs natively through NVIDIA Nemotron 3 Nano Omni (`16 kHz WAV`); TTS uses local synthesis or Web Speech API turn-by-turn.
 7. **Project knowledge images** are not supported (text extraction applies).
 
-## 9. Deployment
+## 9. Deployment (Vercel & Self-Hosted)
 
-- Build: `npm run build`, run: `npm start` (PORT env respected by Next).
-- Set `DATABASE_URL` (move to Postgres by changing the Prisma datasource and running `prisma migrate deploy`), set a strong `CORTEX_SECRET`, and mount a persistent volume at the storage dir.
+CORTEX 5+ automatically adapts between **SQLite + local disk** (development) and **PostgreSQL + Vercel Blob / PostgreSQL StoredBlob** (Vercel / production).
+
+### Vercel Deployment
+
+1. **Create a PostgreSQL database** (Neon via Vercel Marketplace or Vercel Postgres) and copy its connection string (`postgresql://...`).
+2. **Import the GitHub repo** in Vercel and set these **Environment Variables**:
+   - `DATABASE_URL` — your Postgres connection string (`postgresql://...?sslmode=require`)
+   - `NVIDIA_API_KEY` — your `nvapi-...` key
+   - `NVIDIA_BASE_URL` — `https://integrate.api.nvidia.com/v1` (optional default)
+   - `CORTEX_SECRET` — a strong random 64-char hex string (`openssl rand -hex 32`)
+   - `BLOB_READ_WRITE_TOKEN` — *(optional)* attach a Vercel Blob store; if omitted, uploads & thumbnails automatically persist inside PostgreSQL (`StoredBlob` table) so files never fail with `EROFS` or disappear across lambdas.
+   - `CRON_SECRET` — *(optional)* secret for `/api/cron/tasks` scheduled automation runs.
+3. **Deploy**: `vercel.json` runs `node scripts/vercel-build.mjs`, which automatically switches Prisma to PostgreSQL, pushes the schema (`prisma db push`), seeds explore templates, and builds Next.js.
+4. **Notes**:
+   - Scheduled Tasks run via `GET /api/cron/tasks` (configured daily at `08:00 UTC` in `vercel.json` for Vercel Hobby compatibility) and opportunistically when visiting `/tasks`.
+   - Vercel Serverless enforces a 4.5 MB request payload ceiling per upload request when `BLOB_READ_WRITE_TOKEN` is not using direct client uploads; individual images/documents under 4 MB work directly.
+   - Local Python `codeInterpreter` is disabled on serverless Vercel (no Python runtime); set `CORTEX_CODE_INTERPRETER=1` only on Docker/VPS hosts with Python installed.
+
+### Self-Hosted / Docker
+
+- Build: `npm run build`, run: `npm start` (`PORT` env respected by Next).
 - Health probe: `GET /api/health`.
-- The app binds to a single port; no cross-origin calls are made by the browser.

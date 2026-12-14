@@ -38,10 +38,11 @@ export async function createSession(userId: string, userAgent?: string | null): 
     data: { id: sha256(token), userId, expiresAt, userAgent: userAgent?.slice(0, 300) ?? null },
   });
   const jar = await cookies();
+  const isVercel = process.env.VERCEL === '1';
   jar.set(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: false, // the preview gateway terminates TLS; the app itself is served over http
+    secure: isVercel, // enforce Secure cookies on Vercel HTTPS; keep HTTP localhost working locally
     path: '/',
     expires: expiresAt,
   });
@@ -120,10 +121,10 @@ export function sameOrigin(req: Request): boolean {
     if (originHost === host) return true;
     // Forwarded hosts are only trusted when a proxy is explicitly configured;
     // otherwise a spoofed header would defeat this check.
-    const forwarded =
-      process.env.CORTEX_TRUST_PROXY === '1'
-        ? (req.headers.get('x-forwarded-host') ?? '').split(',')[0].trim().toLowerCase()
-        : '';
+    const trustProxy = process.env.CORTEX_TRUST_PROXY === '1' || process.env.VERCEL === '1';
+    const forwarded = trustProxy
+      ? (req.headers.get('x-forwarded-host') ?? '').split(',')[0].trim().toLowerCase()
+      : '';
     return Boolean(forwarded) && originHost === forwarded;
   } catch {
     return false;
@@ -140,10 +141,10 @@ export function appOrigin(req: Request): string | null {
   const configured = (process.env.CORTEX_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
   if (configured) return configured;
 
-  const forwarded =
-    process.env.CORTEX_TRUST_PROXY === '1'
-      ? (req.headers.get('x-forwarded-host') ?? '').split(',')[0].trim()
-      : '';
+  const trustProxy = process.env.CORTEX_TRUST_PROXY === '1' || process.env.VERCEL === '1';
+  const forwarded = trustProxy
+    ? (req.headers.get('x-forwarded-host') ?? '').split(',')[0].trim()
+    : '';
   const candidate = forwarded || req.headers.get('host') || '';
   if (!candidate || !/^[a-z0-9.\-:[\]]+$/i.test(candidate)) return null;
 
@@ -151,19 +152,27 @@ export function appOrigin(req: Request): string | null {
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
+  const vercelHosts = [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_BRANCH_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]
+    .filter((v): v is string => Boolean(v))
+    .map((v) => v.trim().toLowerCase());
+  const lower = candidate.toLowerCase();
   const isLoopback = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(candidate);
-  if (process.env.NODE_ENV === 'production' && !isLoopback && !allowed.includes(candidate.toLowerCase())) {
+  const isVercelDeployment = process.env.VERCEL === '1' && (vercelHosts.includes(lower) || /\.vercel\.app$/i.test(lower));
+  if (process.env.NODE_ENV === 'production' && !isLoopback && !isVercelDeployment && !allowed.includes(lower)) {
     return null;
   }
 
-  const proto =
-    process.env.CORTEX_TRUST_PROXY === '1'
-      ? (req.headers.get('x-forwarded-proto') ?? '').split(',')[0].trim().toLowerCase() === 'https'
-        ? 'https'
-        : 'http'
-      : new URL(req.url).protocol === 'https:'
-        ? 'https'
-        : 'http';
+  const proto = trustProxy
+    ? (req.headers.get('x-forwarded-proto') ?? '').split(',')[0].trim().toLowerCase() === 'https' || process.env.VERCEL === '1'
+      ? 'https'
+      : 'http'
+    : new URL(req.url).protocol === 'https:'
+      ? 'https'
+      : 'http';
   return `${proto}://${candidate}`;
 }
 

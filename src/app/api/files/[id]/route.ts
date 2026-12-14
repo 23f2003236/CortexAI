@@ -1,12 +1,11 @@
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
-import { verifyFileToken, resolvePath } from '@/lib/storage';
-import { createReadStream, statSync } from 'node:fs';
+import { verifyFileToken, readStoredFile } from '@/lib/storage';
 
 /**
- * Private file serving. Access requires EITHER the owning user's session OR
- * a valid short-lived signed token (HMAC). No public access by default.
- * GET /api/files/<attachmentId>?variant=thumb|original&token=<signed>
+ * Private file serving across local disk, Vercel Blob, and DB blob storage.
+ * Access requires EITHER the owning user's session OR a valid short-lived
+ * signed HMAC token.
  */
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
@@ -28,27 +27,19 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   }
   if (!authorized) return new Response('Forbidden', { status: 403 });
 
-  const path = variant === 'thumb' && attachment.thumbnailPath ? attachment.thumbnailPath : attachment.storagePath;
-  let abs: string;
+  const targetPath = variant === 'thumb' && attachment.thumbnailPath ? attachment.thumbnailPath : attachment.storagePath;
+  let data: Buffer;
   try {
-    abs = resolvePath(path);
-  } catch {
-    return new Response('Invalid path', { status: 400 });
-  }
-
-  let stat;
-  try {
-    stat = statSync(abs);
+    data = await readStoredFile(targetPath);
   } catch {
     return new Response('File missing', { status: 404 });
   }
 
   const mime = variant === 'thumb' ? 'image/webp' : attachment.mimeType;
-  const stream = createReadStream(abs) as unknown as ReadableStream;
-  return new Response(stream, {
+  return new Response(new Uint8Array(data), {
     headers: {
       'Content-Type': mime,
-      'Content-Length': String(stat.size),
+      'Content-Length': String(data.length),
       'Cache-Control': 'private, max-age=3600',
       'Content-Disposition': `inline; filename="${encodeURIComponent(attachment.fileName)}"`,
       'X-Content-Type-Options': 'nosniff',

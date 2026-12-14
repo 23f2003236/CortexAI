@@ -4,6 +4,8 @@ import { sameOrigin, getSessionUser } from '@/lib/auth';
 import { rateLimit, clientIp } from '@/lib/ratelimit';
 import { looksLikeMemoryRequest } from '@/lib/memory';
 
+export const maxDuration = 60;
+
 /**
  * Incognito chat: fully ephemeral.
  *

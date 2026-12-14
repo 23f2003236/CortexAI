@@ -3,6 +3,8 @@ import { rateLimit } from '@/lib/ratelimit';
 import { OMNI_AUDIO_MODEL, ProviderError, transcribeAudio } from '@/lib/providers/nvidia';
 import { recordUsage } from '@/lib/titles';
 
+export const maxDuration = 60;
+
 type AudioFormat = 'wav' | 'mp3' | 'webm' | 'ogg' | 'm4a';
 
 function detectAudioFormat(base64: string, mimeType?: string): AudioFormat {

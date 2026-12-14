@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
+import { deleteStoredFile } from '@/lib/storage';
 import { z } from 'zod';
 
 async function owned(userId: string, id: string) {
@@ -72,6 +73,16 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }
 
   const project = await owned(guard.user.id, id);
   if (!project) return Response.json({ error: 'Project not found' }, { status: 404 });
+
+  const [pfiles, atts] = await Promise.all([
+    prisma.projectFile.findMany({ where: { projectId: id, userId: guard.user.id }, select: { storagePath: true } }),
+    prisma.attachment.findMany({ where: { conversation: { projectId: id }, userId: guard.user.id }, select: { storagePath: true, thumbnailPath: true } }),
+  ]);
+  for (const pf of pfiles) await deleteStoredFile(pf.storagePath);
+  for (const a of atts) {
+    await deleteStoredFile(a.storagePath);
+    await deleteStoredFile(a.thumbnailPath);
+  }
 
   // cascade removes conversations, files, chunks, artifacts
   await prisma.project.delete({ where: { id } });

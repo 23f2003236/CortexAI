@@ -1,8 +1,10 @@
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
 import { rateLimit } from '@/lib/ratelimit';
-import { saveBuffer, generateThumbnail, sanitizeFileName, deleteStoredFile } from '@/lib/storage';
-import { extractText, isImageMime, MAX_EXTRACT_CHARS } from '@/lib/providers/extract';
+import { saveBuffer, generateThumbnailFromBuffer, sanitizeFileName, deleteStoredFile } from '@/lib/storage';
+import { extractTextFromBuffer, isImageMime, MAX_EXTRACT_CHARS } from '@/lib/providers/extract';
+
+export const maxDuration = 60;
 
 /**
  * Upload endpoint. One or many files per request (the client sends them in
@@ -88,7 +90,7 @@ export async function POST(req: Request) {
     let savedThumbPath: string | null = null;
     try {
       const buf = Buffer.from(await file.arrayBuffer());
-      const { storagePath } = await saveBuffer(user.id, buf, fileName);
+      const { storagePath } = await saveBuffer(user.id, buf, fileName, mime);
       savedPath = storagePath;
 
       let thumbnailPath: string | null = null;
@@ -99,14 +101,14 @@ export async function POST(req: Request) {
       let error: string | null = null;
 
       if (isImage) {
-        const thumb = await generateThumbnail(storagePath, mime);
+        const thumb = await generateThumbnailFromBuffer(user.id, buf, fileName, mime);
         thumbnailPath = thumb.thumbnailPath;
         savedThumbPath = thumb.thumbnailPath;
         width = thumb.width;
         height = thumb.height;
       } else {
         try {
-          const extracted = await extractText(storagePath, fileName, mime);
+          const extracted = await extractTextFromBuffer(buf, fileName, mime);
           textContent = extracted.text;
           if (extracted.truncated) {
             error = `Document truncated at ${MAX_EXTRACT_CHARS} characters for context limits.`;

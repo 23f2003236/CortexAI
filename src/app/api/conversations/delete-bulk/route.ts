@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
+import { deleteStoredFile } from '@/lib/storage';
 import { z } from 'zod';
 
 export async function POST(req: Request) {
@@ -19,6 +20,15 @@ export async function POST(req: Request) {
   const conversations = await prisma.conversation.findMany({ where: { id: { in: parsed.data.ids }, userId: guard.user.id } });
   const ownedIds = conversations.map((c) => c.id);
   if (ownedIds.length === 0) return Response.json({ error: 'No matching conversations' }, { status: 404 });
+
+  const atts = await prisma.attachment.findMany({
+    where: { conversationId: { in: ownedIds }, userId: guard.user.id },
+    select: { storagePath: true, thumbnailPath: true },
+  });
+  for (const a of atts) {
+    await deleteStoredFile(a.storagePath);
+    await deleteStoredFile(a.thumbnailPath);
+  }
 
   await prisma.artifact.updateMany({ where: { conversationId: { in: ownedIds }, userId: guard.user.id }, data: { conversationId: null } });
   const result = await prisma.conversation.deleteMany({ where: { id: { in: ownedIds }, userId: guard.user.id } });

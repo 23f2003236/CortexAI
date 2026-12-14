@@ -1,6 +1,9 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
 import { z } from 'zod';
+
+const IS_PG = Boolean(process.env.DATABASE_URL?.startsWith('postgres'));
 
 export async function GET(req: Request) {
   const guard = await requireUser(req);
@@ -10,13 +13,14 @@ export async function GET(req: Request) {
   const conversationId = url.searchParams.get('conversationId') ?? '';
   const cursor = url.searchParams.get('cursor') ?? undefined;
   const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 30), 1), 60);
+  const titleFilter = (IS_PG ? { contains: q, mode: 'insensitive' } : { contains: q }) as Prisma.StringFilter;
 
   const artifacts = await prisma.artifact.findMany({
     where: {
       userId: guard.user.id,
       isTemplate: false,
       ...(conversationId ? { conversationId } : {}),
-      ...(q ? { title: { contains: q } } : {}),
+      ...(q ? { title: titleFilter } : {}),
     },
     orderBy: { updatedAt: 'desc' },
     take: limit + 1,

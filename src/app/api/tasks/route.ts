@@ -1,8 +1,10 @@
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
 import { AUTO_MODEL, getModel } from '@/lib/providers/registry';
-import { computeNextRunAt, ensureSchedulerStarted, parseTimeOfDay } from '@/lib/scheduler';
+import { computeNextRunAt, ensureSchedulerStarted, parseTimeOfDay, tickDueTasks } from '@/lib/scheduler';
 import { z } from 'zod';
+
+export const maxDuration = 60;
 
 const createSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -19,6 +21,16 @@ export async function GET(req: Request) {
   ensureSchedulerStarted();
   const guard = await requireUser(req);
   if ('response' in guard) return guard.response;
+
+  // On serverless Vercel, opportunistically tick any due task for this user when visiting /tasks.
+  if (process.env.VERCEL === '1') {
+    const dueCount = await prisma.scheduledTask.count({
+      where: { userId: guard.user.id, enabled: true, nextRunAt: { lte: new Date() } },
+    });
+    if (dueCount > 0) {
+      await tickDueTasks().catch(() => {});
+    }
+  }
 
   const tasks = await prisma.scheduledTask.findMany({
     where: { userId: guard.user.id },

@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
 import { saveBuffer, sanitizeFileName, deleteStoredFile } from '@/lib/storage';
-import { extractText, isImageMime } from '@/lib/providers/extract';
+import { extractTextFromBuffer, isImageMime } from '@/lib/providers/extract';
 import { chunkText } from '@/lib/rag';
 
 /**
@@ -45,11 +45,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
     try {
       const buf = Buffer.from(await file.arrayBuffer());
-      const { storagePath } = await saveBuffer(guard.user.id, buf, fileName);
+      const { storagePath } = await saveBuffer(guard.user.id, buf, fileName, mime);
       let projectFileId: string | null = null;
 
       try {
-        const { text, truncated } = await extractText(storagePath, fileName, mime);
+        const { text, truncated } = await extractTextFromBuffer(buf, fileName, mime);
         const chunks = chunkText(text);
 
         const projectFile = await prisma.projectFile.create({

@@ -2,6 +2,8 @@ import { prisma } from '@/lib/db';
 import { requireUser } from '@/lib/auth';
 import { cleanExportMarkdown, markdownToDocxBuffer, markdownToPdfBuffer, type ExportSection } from '@/lib/exporters';
 
+export const maxDuration = 60;
+
 function safeSlug(input: string): string {
   return input.replace(/[^a-z0-9-_ ]/gi, '').trim().replace(/\s+/g, '-').toLowerCase() || 'conversation';
 }

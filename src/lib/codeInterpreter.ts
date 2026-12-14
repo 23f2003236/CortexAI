@@ -140,7 +140,7 @@ print("CORTEX_SANDBOX_READY", json.dumps(DATA_FILES))
     const outcome = await new Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>((resolve) => {
       let child: ChildProcess;
       try {
-        child = spawn(pythonCommand(), ['-E', '-B', scriptPath], {
+        child = spawn(/*turbopackIgnore: true*/ pythonCommand(), ['-E', '-B', scriptPath], {
           cwd: dir,
           env,
           windowsHide: true,

@@ -1,5 +1,8 @@
 import { prisma } from '@/lib/db';
 import { requireUser } from '@/lib/auth';
+import type { Prisma } from '@prisma/client';
+
+const IS_PG = /^postgres(ql)?:\/\//i.test(process.env.DATABASE_URL ?? '');
 
 /** Explore gallery: curated, trusted templates. */
 export async function GET(req: Request) {
@@ -8,12 +11,13 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const category = url.searchParams.get('category') ?? '';
   const q = url.searchParams.get('q') ?? '';
+  const titleFilter = (IS_PG ? { contains: q, mode: 'insensitive' } : { contains: q }) as Prisma.StringFilter;
 
   const templates = await prisma.artifact.findMany({
     where: {
       isTemplate: true,
       ...(category ? { category } : {}),
-      ...(q ? { title: { contains: q } } : {}),
+      ...(q ? { title: titleFilter } : {}),
     },
     orderBy: [{ category: 'asc' }, { createdAt: 'asc' }],
     select: { id: true, title: true, description: true, type: true, category: true, updatedAt: true },

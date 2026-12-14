@@ -1,9 +1,10 @@
-import { readFile } from 'node:fs/promises';
+import { readStoredFile } from '@/lib/storage';
 
 /**
  * Document text extraction for chat attachments and project knowledge.
  * Supports: txt, md, csv, json, html, xml, source code, PDF, DOCX, XLSX/XLS.
- * Real parsers, real errors — a failed extraction is reported, never skipped.
+ * Operates directly on in-memory Buffers so it works across local disk,
+ * Vercel Blob, and database-backed storage backends.
  */
 
 export const MAX_EXTRACT_CHARS = 400_000;
@@ -22,9 +23,8 @@ function looksBinary(buf: Buffer): boolean {
   return suspicious / Math.max(1, sample.length) > 0.1;
 }
 
-export async function extractText(filePath: string, fileName: string, mimeType: string): Promise<ExtractResult> {
+export async function extractTextFromBuffer(buf: Buffer, fileName: string, mimeType: string): Promise<ExtractResult> {
   const ext = fileName.toLowerCase().split('.').pop() ?? '';
-  const buf = await readFile(filePath);
 
   if (ext === 'pdf' || mimeType === 'application/pdf') {
     const { PDFParse } = await import('pdf-parse');
@@ -56,11 +56,15 @@ export async function extractText(filePath: string, fileName: string, mimeType: 
     return cap(parts.join('\n\n'));
   }
 
-  // text-ish formats
   if (looksBinary(buf)) {
     throw new Error(`Unsupported or binary file type: ${fileName}. Supported: txt, md, csv, json, html, code files, pdf, docx, xlsx.`);
   }
   return cap(buf.toString('utf8'));
+}
+
+export async function extractText(filePath: string, fileName: string, mimeType: string): Promise<ExtractResult> {
+  const buf = await readStoredFile(filePath);
+  return extractTextFromBuffer(buf, fileName, mimeType);
 }
 
 function cap(text: string): ExtractResult {

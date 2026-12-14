@@ -29,7 +29,7 @@ export function clientIp(req: Request): string {
   // overwrite them. Trust them only when explicitly configured, and take the
   // right-most hop (the one appended by our proxy), never the client-supplied
   // left-most value.
-  if (process.env.CORTEX_TRUST_PROXY !== '1') return 'local';
+  if (process.env.CORTEX_TRUST_PROXY !== '1' && process.env.VERCEL !== '1') return 'local';
   const fwd = req.headers.get('x-forwarded-for');
   if (fwd) {
     const hops = fwd

@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
+import { deleteStoredFile } from '@/lib/storage';
 import { z } from 'zod';
 
 async function owned(userId: string, conversationId: string) {
@@ -87,6 +88,16 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }
 
   const conversation = await owned(guard.user.id, id);
   if (!conversation) return Response.json({ error: 'Conversation not found' }, { status: 404 });
+
+  // clean up attachment files before cascading
+  const atts = await prisma.attachment.findMany({
+    where: { conversationId: id, userId: guard.user.id },
+    select: { storagePath: true, thumbnailPath: true },
+  });
+  for (const a of atts) {
+    await deleteStoredFile(a.storagePath);
+    await deleteStoredFile(a.thumbnailPath);
+  }
 
   // detach artifacts owned by this user before cascading
   await prisma.artifact.updateMany({ where: { conversationId: id, userId: guard.user.id }, data: { conversationId: null } });

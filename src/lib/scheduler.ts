@@ -211,6 +211,8 @@ export async function tickDueTasks(): Promise<number> {
 }
 
 export function ensureSchedulerStarted(): void {
+  // Vercel serverless freezes after response; Vercel Cron triggers /api/cron/tasks instead.
+  if (process.env.VERCEL === '1') return;
   const state = getState();
   if (state.started) return;
   state.started = true;

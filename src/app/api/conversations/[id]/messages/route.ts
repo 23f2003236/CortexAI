@@ -12,6 +12,8 @@ import { resolvePath } from '@/lib/storage';
 import type { ImageForAnalysis } from '@/lib/vision';
 import { z } from 'zod';
 
+export const maxDuration = 60;
+
 const bodySchema = z.object({
   // Empty only when continueMessageId is supplied.
   content: z.string().max(60_000).optional(),

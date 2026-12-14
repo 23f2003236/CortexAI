@@ -2,6 +2,8 @@ import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
 import { executeScheduledTask } from '@/lib/scheduler';
 
+export const maxDuration = 60;
+
 /** Trigger an immediate execution of a scheduled task. */
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   if (!sameOrigin(req)) return Response.json({ error: 'Cross-origin request rejected' }, { status: 403 });

@@ -5,6 +5,8 @@ import { MODELS, DEFAULT_MODEL, UTILITY_MODEL } from '@/lib/providers/registry';
 import { recordUsage } from '@/lib/titles';
 import { z } from 'zod';
 
+export const maxDuration = 60;
+
 /**
  * Arena mode: the same prompt goes to two models in parallel, and each answer
  * is returned with its latency. No conversation is persisted; the point is

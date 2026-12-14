@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { visionComplete } from './providers/nvidia';
+import { readStoredFile } from './storage';
 
 /**
  * Vision pipeline for image attachments.
@@ -37,7 +37,7 @@ const BATCH_SIZE = 12;
 
 async function toDataUrl(storagePath: string, mimeType: string, inlineBase64?: string): Promise<string> {
   if (inlineBase64) return `data:${mimeType};base64,${inlineBase64}`;
-  const buf = await readFile(storagePath);
+  const buf = await readStoredFile(storagePath);
   return `data:${mimeType};base64,${buf.toString('base64')}`;
 }
 
@@ -139,5 +139,5 @@ export async function directVisionAnswer(
 }
 
 export function pathForStorage(storagePath: string): string {
-  return path.isAbsolute(storagePath) ? storagePath : path.join(process.cwd(), storagePath);
+  return path.isAbsolute(storagePath) ? storagePath : path.join(/*turbopackIgnore: true*/ process.cwd(), storagePath);
 }

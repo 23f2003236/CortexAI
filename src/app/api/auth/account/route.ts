@@ -22,11 +22,24 @@ export async function DELETE(req: Request) {
 
   const uid = user.id;
 
-  // remove stored files from disk (DB rows cascade)
-  const dirs = [join(process.cwd(), '.data', 'uploads', uid)];
-  for (const dir of dirs) {
-    await readdir(dir).then(async (files) => {
-      for (const f of files) await deleteStoredFile(join(dir, f));
+  // Collect all stored attachments & project files before cascading DB rows
+  const [atts, pfiles] = await Promise.all([
+    prisma.attachment.findMany({ where: { userId: uid }, select: { storagePath: true, thumbnailPath: true } }),
+    prisma.projectFile.findMany({ where: { userId: uid }, select: { storagePath: true } }),
+  ]);
+  for (const a of atts) {
+    await deleteStoredFile(a.storagePath);
+    await deleteStoredFile(a.thumbnailPath);
+  }
+  for (const pf of pfiles) {
+    await deleteStoredFile(pf.storagePath);
+  }
+
+  // Also sweep local dev directory if any orphaned local files exist
+  if (process.env.VERCEL !== '1') {
+    const dir = join(/*turbopackIgnore: true*/ process.cwd(), '.data', 'uploads', uid);
+    await readdir(/*turbopackIgnore: true*/ dir).then(async (files) => {
+      for (const f of files) await deleteStoredFile(join(/*turbopackIgnore: true*/ dir, f));
     }).catch(() => {});
   }
 

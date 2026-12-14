@@ -1,7 +1,10 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { requireUser, sameOrigin } from '@/lib/auth';
 import { rateLimit } from '@/lib/ratelimit';
 import { z } from 'zod';
+
+const IS_PG = Boolean(process.env.DATABASE_URL?.startsWith('postgres'));
 
 // GET /api/conversations — paginated list with filters
 // query params: filter=all|pinned|archived, q=search, cursor, limit, projectId
@@ -20,7 +23,7 @@ export async function GET(req: Request) {
   else if (filter === 'archived') where.archived = true;
   else if (filter === 'all') where.archived = false;
   if (projectId) where.projectId = projectId;
-  if (q) where.title = { contains: q };
+  if (q) where.title = (IS_PG ? { contains: q, mode: 'insensitive' } : { contains: q }) as Prisma.StringFilter;
 
   const conversations = await prisma.conversation.findMany({
     where,

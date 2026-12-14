@@ -34,6 +34,7 @@ model User {
   assistants           Assistant[]
   scheduledTasks       ScheduledTask[]
   connectors           Connector[]
+  storedBlobs          StoredBlob[]
 }
 
 model Session {
@@ -408,5 +409,18 @@ model Connector {
   updatedAt DateTime @updatedAt
 
   @@index([userId, updatedAt])
+}
+
+/// Fallback binary storage used on read-only serverless platforms (e.g. Vercel)
+/// when BLOB_READ_WRITE_TOKEN is not configured. Locally files live on disk.
+model StoredBlob {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  mimeType  String
+  data      Bytes
+  createdAt DateTime @default(now())
+
+  @@index([userId])
 }
 
