@@ -11,12 +11,28 @@ import path from 'node:path';
  */
 const schemaPath = path.join(process.cwd(), 'prisma', 'schema.prisma');
 const originalSchema = readFileSync(schemaPath, 'utf8');
-const dbUrl = (process.env.DATABASE_URL ?? '').trim();
+const dbUrl = (
+  process.env.DATABASE_URL ||
+  process.env.POSTGRES_PRISMA_URL ||
+  process.env.POSTGRES_URL ||
+  ''
+).trim();
 const isPostgres = /^postgres(ql)?:\/\//i.test(dbUrl);
+
+if (process.env.VERCEL === '1' && !isPostgres) {
+  console.error(
+    '\n[vercel-build] ERROR: PostgreSQL DATABASE_URL is missing!\n' +
+      'On Vercel, SQLite cannot persist data across serverless lambdas.\n' +
+      'Add a Neon/PostgreSQL database in Vercel Storage or set DATABASE_URL=postgresql://... in Project Settings -> Environment Variables, then redeploy.\n',
+  );
+  process.exit(1);
+}
+
+const childEnv = { ...process.env, ...(dbUrl ? { DATABASE_URL: dbUrl } : {}) };
 
 function run(cmd) {
   console.log(`[vercel-build] > ${cmd}`);
-  execSync(cmd, { stdio: 'inherit', env: process.env });
+  execSync(cmd, { stdio: 'inherit', env: childEnv });
 }
 
 try {

@@ -60,6 +60,40 @@ const SLASH_COMMANDS = [
 const IMAGE_MIMES = ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"];
 const MAX_IMAGE_MB = 12;
 const MAX_DOC_MB = 30;
+const MAX_DIRECT_IMAGE_BYTES = 3.8 * 1024 * 1024;
+
+/** Shrink oversized photos in-browser so large phone images stay under Vercel's 4.5MB body ceiling. */
+async function prepareImageForUpload(file: File): Promise<File> {
+  const mime = file.type.toLowerCase();
+  if (file.size <= MAX_DIRECT_IMAGE_BYTES || mime === "image/gif" || !mime.startsWith("image/")) {
+    return file;
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const maxDim = 2200;
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return file;
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const outMime = mime === "image/webp" ? "image/webp" : "image/jpeg";
+      const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, outMime, 0.86));
+      if (!blob || blob.size >= file.size) return file;
+      const ext = outMime === "image/webp" ? "webp" : "jpg";
+      const baseName = file.name.replace(/\.[^.]+$/, "");
+      return new File([blob], `${baseName}.${ext}`, { type: outMime });
+    } finally {
+      bitmap.close();
+    }
+  } catch {
+    return file;
+  }
+}
 
 /** Chunked base64: spreading a whole recording into String.fromCharCode blows
  *  the JS call stack once audio passes ~100 KB. */
@@ -260,23 +294,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // ---------- uploads ----------
   const uploadOne = useCallback(
-    (item: PendingAttachment, conversationId: string | null) => {
+    async (item: PendingAttachment, conversationId: string | null): Promise<{ localId: string; serverId: string | null }> => {
+      if (item.serverId) return { localId: item.localId, serverId: item.serverId };
+      const update = (patch: Partial<PendingAttachment>) =>
+        setAttachments((prev) => prev.map((a) => (a.localId === item.localId ? { ...a, ...patch } : a)));
+
+      const fd = new FormData();
+      if (!item.base64) {
+        if (conversationId) fd.append("conversationId", conversationId);
+        const rawFile = item.file;
+        if (!rawFile) {
+          update({ status: "error", error: "File data missing" });
+          return { localId: item.localId, serverId: null };
+        }
+        const uploadFile = item.kind === "image" ? await prepareImageForUpload(rawFile) : rawFile;
+        fd.append("files", uploadFile, uploadFile.name || item.name);
+      }
+
       return new Promise<{ localId: string; serverId: string | null }>((resolve) => {
         const xhr = new XMLHttpRequest();
-        const update = (patch: Partial<PendingAttachment>) =>
-          setAttachments((prev) => prev.map((a) => (a.localId === item.localId ? { ...a, ...patch } : a)));
         update({ status: "uploading", progress: 0, xhr });
-        const fd = new FormData();
-        if (item.serverId) return resolve({ localId: item.localId, serverId: item.serverId });
-        if (!item.base64) {
-          if (conversationId) fd.append("conversationId", conversationId);
-          const file = item.file;
-          if (!file) {
-            update({ status: "error", error: "File data missing" });
-            return resolve({ localId: item.localId, serverId: null });
-          }
-          fd.append("files", file, item.name);
-        }
         xhr.open("POST", "/api/uploads");
         xhr.upload.onprogress = (e) => {
           if (e.lengthComputable) update({ progress: Math.round((e.loaded / e.total) * 100) });
@@ -293,7 +330,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               resolve({ localId: item.localId, serverId: null });
             }
           } catch {
-            update({ status: "error", error: "Upload failed: invalid server response" });
+            const msg =
+              xhr.status === 413
+                ? "File exceeds Vercel's 4.5MB upload limit (add BLOB_READ_WRITE_TOKEN or use a smaller file)."
+                : `Upload failed (${xhr.status || "invalid server response"})`;
+            update({ status: "error", error: msg });
             resolve({ localId: item.localId, serverId: null });
           }
         };

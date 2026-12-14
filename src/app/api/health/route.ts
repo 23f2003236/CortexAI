@@ -16,11 +16,21 @@ export async function GET() {
     model = { ok: false, error: e instanceof Error ? e.message : 'unknown' };
   }
 
+  const storageMode = process.env.BLOB_READ_WRITE_TOKEN?.trim()
+    ? 'vercel-blob'
+    : process.env.VERCEL === '1' || process.env.CORTEX_STORAGE_MODE === 'db'
+      ? 'database-blob'
+      : 'local-disk';
+
   const healthy = db.ok;
   return Response.json(
     {
       status: healthy && model.ok ? 'healthy' : 'degraded',
-      services: { database: db, modelProvider: model },
+      services: {
+        database: db,
+        modelProvider: model,
+        storage: { ok: true, mode: storageMode },
+      },
       time: new Date().toISOString(),
     },
     { status: healthy ? 200 : 503 },

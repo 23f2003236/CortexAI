@@ -6,6 +6,9 @@ const nextConfig: NextConfig = {
   partialPrefetching: false,
   devIndicators: false,
   serverExternalPackages: ["pdf-parse", "pdfjs-dist", "pdfkit", "docx", "pptxgenjs"],
+  outputFileTracingExcludes: {
+    "*": [".data/**", ".git/**", "scripts/**"],
+  },
   turbopack: {
     rules: {
       "*.css": {
