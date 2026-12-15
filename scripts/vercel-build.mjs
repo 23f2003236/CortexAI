@@ -11,19 +11,31 @@ import path from 'node:path';
  */
 const schemaPath = path.join(process.cwd(), 'prisma', 'schema.prisma');
 const originalSchema = readFileSync(schemaPath, 'utf8');
-const dbUrl = (
-  process.env.DATABASE_URL ||
-  process.env.POSTGRES_PRISMA_URL ||
-  process.env.POSTGRES_URL ||
-  ''
-).trim();
+
+const candidates = [
+  process.env.DATABASE_URL,
+  process.env.POSTGRES_PRISMA_URL,
+  process.env.POSTGRES_URL,
+  process.env.STORAGE_POSTGRES_URL,
+  process.env.STORAGE_DATABASE_URL,
+  ...Object.entries(process.env)
+    .filter(([k]) => /^(?:.*_)?(?:DATABASE_URL|POSTGRES.*URL|DIRECT_URL)$/i.test(k))
+    .map(([, v]) => v),
+]
+  .map((v) => (v ?? '').trim())
+  .filter(Boolean);
+
+// Prefer direct postgres(ql):// URL over prisma+postgres:// so Prisma Client + db push work natively
+const pgDirectUrl = candidates.find((u) => /^postgres(ql)?:\/\//i.test(u));
+const dbUrl = pgDirectUrl || candidates[0] || '';
 const isPostgres = /^postgres(ql)?:\/\//i.test(dbUrl);
 
 if (process.env.VERCEL === '1' && !isPostgres) {
   console.error(
-    '\n[vercel-build] ERROR: PostgreSQL DATABASE_URL is missing!\n' +
-      'On Vercel, SQLite cannot persist data across serverless lambdas.\n' +
-      'Add a Neon/PostgreSQL database in Vercel Storage or set DATABASE_URL=postgresql://... in Project Settings -> Environment Variables, then redeploy.\n',
+    '\n[vercel-build] ERROR: Direct PostgreSQL URL is missing!\n' +
+      'Detected env vars: DATABASE_URL=' + (process.env.DATABASE_URL ? '[set]' : '[empty]') +
+      ', POSTGRES_URL=' + (process.env.POSTGRES_URL ? '[set]' : '[empty]') + '\n' +
+      'Click "Add" on Prisma Postgres in Vercel Integrations or set DATABASE_URL=postgresql://... in Environment Variables, then redeploy.\n',
   );
   process.exit(1);
 }
