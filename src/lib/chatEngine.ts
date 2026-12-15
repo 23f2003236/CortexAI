@@ -199,38 +199,49 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
         }
 
         const allSources: EngineResult['sources'] = [];
+        let lastSearchErr = '';
         for (const q of queries) {
           if (signal.aborted) break;
-          const results = await webSearch(String(q), 6);
-          emit({ type: 'status', stage: 'searching', label: `Searched: “${String(q).slice(0, 60)}”`, detail: `${results.length} results` });
-          for (const r of results.slice(0, 4)) {
-            if (!allSources.some((s) => s.url === r.url)) {
-              allSources.push({ url: r.url, title: r.title, hostName: r.hostName, date: r.date, snippet: r.snippet });
+          try {
+            const results = await webSearch(String(q), 6);
+            emit({ type: 'status', stage: 'searching', label: `Searched: “${String(q).slice(0, 60)}”`, detail: `${results.length} results` });
+            for (const r of results.slice(0, 4)) {
+              if (!allSources.some((s) => s.url === r.url)) {
+                allSources.push({ url: r.url, title: r.title, hostName: r.hostName, date: r.date, snippet: r.snippet });
+              }
             }
+          } catch (e) {
+            if (signal.aborted) throw e;
+            lastSearchErr = e instanceof Error ? e.message : String(e);
           }
         }
 
-        emit({ type: 'status', stage: 'reading', label: 'Reading sources', detail: `${allSources.length} pages` });
-        const evidenceBlocks: string[] = [];
-        let readCount = 0;
-        for (const s of allSources) {
-          if (readCount >= 3 || signal.aborted) break;
-          try {
-            const page = await readPage(s.url);
-            evidenceBlocks.push(`[${evidenceBlocks.length + 1}] TITLE: ${page.title}\nURL: ${page.url}\nPUBLISHED: ${page.publishedTime ?? s.date ?? 'unknown'}\nCONTENT:\n${page.text.slice(0, 6000)}`);
-            readCount++;
-          } catch {
-            evidenceBlocks.push(`[${evidenceBlocks.length + 1}] TITLE: ${s.title}\nURL: ${s.url}\nSNIPPET ONLY:\n${s.snippet}`);
+        if (allSources.length > 0) {
+          emit({ type: 'status', stage: 'reading', label: 'Reading sources', detail: `${allSources.length} pages` });
+          const evidenceBlocks: string[] = [];
+          let readCount = 0;
+          for (const s of allSources) {
+            if (readCount >= 3 || signal.aborted) break;
+            try {
+              const page = await readPage(s.url);
+              evidenceBlocks.push(`[${evidenceBlocks.length + 1}] TITLE: ${page.title}\nURL: ${page.url}\nPUBLISHED: ${page.publishedTime ?? s.date ?? 'unknown'}\nCONTENT:\n${page.text.slice(0, 6000)}`);
+              readCount++;
+            } catch {
+              evidenceBlocks.push(`[${evidenceBlocks.length + 1}] TITLE: ${s.title}\nURL: ${s.url}\nSNIPPET ONLY:\n${s.snippet}`);
+            }
           }
-        }
-        if (evidenceBlocks.length === 0 && allSources.length > 0) {
-          for (const s of allSources.slice(0, 5)) {
-            evidenceBlocks.push(`[${evidenceBlocks.length + 1}] TITLE: ${s.title}\nURL: ${s.url}\nSNIPPET ONLY:\n${s.snippet}`);
+          if (evidenceBlocks.length === 0) {
+            for (const s of allSources.slice(0, 5)) {
+              evidenceBlocks.push(`[${evidenceBlocks.length + 1}] TITLE: ${s.title}\nURL: ${s.url}\nSNIPPET ONLY:\n${s.snippet}`);
+            }
           }
+          result.sources = allSources.slice(0, 10);
+          if (result.sources.length > 0) emit({ type: 'sources', sources: result.sources });
+          searchEvidence = `## Web search evidence (numbered)\nUse these sources; cite them inline as [n]. Answer from this evidence when it is relevant; say when information is missing.\n\n${evidenceBlocks.join('\n\n=====\n\n')}`;
+        } else {
+          emit({ type: 'status', stage: 'searching', label: 'Live search unavailable — answering from knowledge' });
+          searchEvidence = `## Web search note\nLive web search returned no accessible sources (${lastSearchErr || 'unavailable'}). Answer honestly using established knowledge, and clearly tell the user if real-time live verification could not be fetched.`;
         }
-        result.sources = allSources.slice(0, 10);
-        if (result.sources.length > 0) emit({ type: 'sources', sources: result.sources });
-        searchEvidence = `## Web search evidence (numbered)\nUse these sources; cite them inline as [n]. Answer from this evidence when it is relevant; say when information is missing.\n\n${evidenceBlocks.join('\n\n=====\n\n')}`;
       }
 
       // URL fetch (works even when the search toggle is off)

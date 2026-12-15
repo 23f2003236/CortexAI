@@ -19,7 +19,10 @@ export interface ParsedArtifact {
   code: string;
 }
 
-export function parseArtifactTags(content: string): { content: string; artifacts: ParsedArtifact[] } {
+export function parseArtifactTags(
+  content: string,
+  opts?: { recoverUnclosed?: boolean },
+): { content: string; artifacts: ParsedArtifact[] } {
   const openRe = /<cortex-artifact\b([^>]*)>/i;
   const closeTag = '</cortex-artifact>';
   const artifacts: ParsedArtifact[] = [];
@@ -32,21 +35,22 @@ export function parseArtifactTags(content: string): { content: string; artifacts
     const openStart = cursor + open.index;
     const tagEnd = openStart + open[0].length;
     const closeIdx = content.indexOf(closeTag, tagEnd);
-    // An unterminated tag is almost always a truncated stream or a plain-text
-    // mention. Do not treat the rest of the message as artifact source.
-    if (closeIdx === -1) break;
+    const recover = Boolean(opts?.recoverUnclosed) && closeIdx === -1;
+    // An unterminated tag stays visible during streaming or when tiny; only
+    // recover it when the run stopped/truncated after emitting real body content.
+    if (closeIdx === -1 && (!recover || content.slice(tagEnd).trim().length < 40)) break;
 
     const attrsRaw = open[1] ?? '';
     const typeMatch = attrsRaw.match(/type\s*=\s*["']([a-z]+)["']/i);
     const titleMatch = attrsRaw.match(/title\s*=\s*["']([^"']*)["']/i);
     const type = (typeMatch?.[1]?.toLowerCase() ?? 'html') as ArtifactType;
     const title = (titleMatch?.[1] ?? 'Untitled artifact').slice(0, 120);
-    const code = content.slice(tagEnd, closeIdx).trim();
+    const code = (closeIdx === -1 ? content.slice(tagEnd) : content.slice(tagEnd, closeIdx)).trim();
     const validType: ArtifactType = (ARTIFACT_TYPES as readonly string[]).includes(type) ? type : 'html';
 
     cleaned += content.slice(cursor, openStart);
     artifacts.push({ type: validType, title, code });
-    cursor = closeIdx + closeTag.length;
+    cursor = closeIdx === -1 ? content.length : closeIdx + closeTag.length;
   }
 
   if (artifacts.length === 0) return { content, artifacts };

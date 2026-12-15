@@ -330,6 +330,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
       let buffer = "";
       let done = false;
       let sawError = false;
+      let sawDone = false;
 
       const handleEvent = (payload: string) => {
         if (payload === "[DONE]") {
@@ -383,6 +384,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             window.dispatchEvent(new Event("cortex:memories-updated"));
           }
         } else if (type === "done") {
+          sawDone = true;
           if (ev.title) setTitle(String(ev.title));
           if (ev.codeRun) {
             setMessages((prev) =>
@@ -476,7 +478,14 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
       } finally {
         streamingIdRef.current = null;
       }
-      return sawError;
+      if (!sawDone && !sawError && !signal.aborted) {
+        upsertMessage(assistantId, {
+          stopped: true,
+          truncated: true,
+          error: "Stream disconnected before completion — press Continue or Retry.",
+        });
+      }
+      return { sawError, sawDone };
     },
     [appendDelta, appendThinking, toast, upsertMessage]
   );
@@ -519,7 +528,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             attachments: payload.imagesData?.map((i) => ({ id: i.id, fileName: i.name, kind: "image", mimeType: i.mimeType, size: 0, status: "ready" })),
           };
           setMessages([...baseMessages, userMsg, { id: assistantId, role: "assistant", content: "" }]);
-          const sawError = await streamChat(
+          const { sawError } = await streamChat(
             "/api/incognito/chat",
             {
               content: payload.content,
@@ -588,7 +597,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
           const assistantId = `tmp-a-${Date.now()}`;
           setMessages((prev) => [...prev, { id: assistantId, role: "assistant", content: "" }]);
 
-          const sawError = await streamChat(
+          const { sawError, sawDone } = await streamChat(
             `/api/conversations/${targetConvId}/messages`,
             {
               content: payload.content,
@@ -606,7 +615,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             assistantId,
           );
 
-          // replace temp ids with real persisted state
+          // replace temp ids with real persisted state (preserving streamed text if stream ended abruptly)
           if (targetConvId) {
             if (createdNew && navigateOnCreate && lastArtifactRef.current) {
               // Preserve the freshly created artifact across the route remount.
@@ -619,10 +628,29 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
                 // storage may be unavailable
               }
             }
+            let streamedSnapshot: UiMessage | undefined;
+            setMessages((prev) => {
+              streamedSnapshot = prev.find((m) => m.id === assistantId);
+              return prev;
+            });
             const convRes = await fetch(`/api/conversations/${targetConvId}?limit=100`);
             if (convRes.ok) {
               const d = await convRes.json();
-              setMessages((d.messages ?? []).map(mapServerMessage));
+              const serverMsgs = (d.messages ?? []).map(mapServerMessage) as UiMessage[];
+              if (!sawDone && !controller.signal.aborted && streamedSnapshot) {
+                const lastServer = serverMsgs[serverMsgs.length - 1];
+                if (lastServer && lastServer.role === "assistant" && !lastServer.content && !lastServer.error) {
+                  serverMsgs[serverMsgs.length - 1] = {
+                    ...lastServer,
+                    content: streamedSnapshot.content,
+                    thinking: streamedSnapshot.thinking || lastServer.thinking,
+                    stopped: true,
+                    truncated: Boolean(streamedSnapshot.content),
+                    error: streamedSnapshot.error ?? "Response interrupted before finishing — press Continue or Retry.",
+                  };
+                }
+              }
+              setMessages(serverMsgs);
               setNextCursor(d.nextCursor ?? null);
               setExistingImageCount((d.messages ?? []).flatMap((m: { attachments?: Array<{ kind: string }> }) => (m.attachments ?? []).filter((a: { kind: string }) => a.kind === "image")).length);
             } else if (sawError) {
@@ -674,7 +702,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
       const controller = new AbortController();
       abortRef.current = controller;
       try {
-        const sawError = await streamChat(
+        const { sawError } = await streamChat(
           `/api/conversations/${convId}/messages`,
           { content: "", continueMessageId: messageId },
           controller.signal,

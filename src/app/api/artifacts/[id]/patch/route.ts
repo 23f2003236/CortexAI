@@ -5,7 +5,7 @@ import { DEFAULT_MODEL, getModel } from '@/lib/providers/registry';
 import { recordUsage } from '@/lib/titles';
 import { z } from 'zod';
 
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * AI-assisted selection edit for artifacts. The browser sends the selected

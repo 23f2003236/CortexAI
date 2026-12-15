@@ -2,6 +2,8 @@ import { prisma } from '@/lib/db';
 import { requireUser } from '@/lib/auth';
 import { markdownToDocxBuffer, markdownToPdfBuffer, markdownToPptxBuffer } from '@/lib/exporters';
 
+export const maxDuration = 60;
+
 /** Real file download by artifact type, or formatted conversion (?format=pdf|docx|pptx). */
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const guard = await requireUser(req);

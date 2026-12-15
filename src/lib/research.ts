@@ -88,15 +88,21 @@ export async function runResearch(
   const pageCache = new Map<string, PageContent>();
 
   async function searchAndCollect(q: string, num = 6): Promise<WebSearchResult[]> {
-    const results = await webSearch(q, num, recencyDays);
-    searchesRun++;
-    step({ at: now(), kind: 'search', label: `Searched: “${q}”`, detail: `${results.length} results` });
-    const fresh = results.filter((r) => !seenUrls.has(r.url));
-    for (const r of fresh.slice(0, 4)) {
-      seenUrls.add(r.url);
-      sources.push({ url: r.url, title: r.title, hostName: r.hostName, date: r.date, snippet: r.snippet });
+    try {
+      const results = await webSearch(q, num, recencyDays);
+      searchesRun++;
+      step({ at: now(), kind: 'search', label: `Searched: “${q}”`, detail: `${results.length} results` });
+      const fresh = results.filter((r) => !seenUrls.has(r.url));
+      for (const r of fresh.slice(0, 4)) {
+        seenUrls.add(r.url);
+        sources.push({ url: r.url, title: r.title, hostName: r.hostName, date: r.date, snippet: r.snippet });
+      }
+      return fresh;
+    } catch (e) {
+      if (signal.aborted) throw e;
+      step({ at: now(), kind: 'error', label: `Search skipped: ${e instanceof Error ? e.message.slice(0, 100) : 'unavailable'}`, detail: q.slice(0, 60) });
+      return [];
     }
-    return fresh;
   }
 
   async function readTopPages(candidates: WebSearchResult[], count: number, signal: AbortSignal): Promise<void> {
@@ -190,7 +196,7 @@ export async function runResearch(
       stopped = true;
     } else {
       step({ at: now(), kind: 'synthesize', label: 'Writing the report', detail: `${searchesRun} searches, ${pagesRead} pages read, ${sources.length} sources` });
-      const evidence = buildEvidence();
+      const evidence = buildEvidence() || 'No external web pages could be retrieved for these queries; synthesize clearly from verified domain knowledge and explicitly note live-web retrieval limitations in ## Limitations.';
       const sys =
         'You are a rigorous research analyst. Write the final report in Markdown using ONLY the numbered evidence provided. ' +
         'Cite with inline markers like [1], [2] matching the evidence numbers — never invent sources or numbers. ' +

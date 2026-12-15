@@ -191,6 +191,7 @@ export async function safeFetch(rawUrl: string, init: RequestInit): Promise<{ re
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const WIKI_UA = 'CortexAI/1.0 (https://github.com/23f2003236/CortexAI)';
 
 function timeoutSignal(ms: number): AbortSignal {
   const factory = (AbortSignal as unknown as { timeout?: (n: number) => AbortSignal }).timeout;
@@ -202,6 +203,7 @@ function timeoutSignal(ms: number): AbortSignal {
 
 function decodeEntities(text: string): string {
   return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/&nbsp;/g, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
@@ -217,21 +219,156 @@ function stripTags(html: string): string {
   return decodeEntities(html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
 }
 
-function unwrapDdgUrl(href: string): string | null {
+function safeHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+function unwrapSearchUrl(href: string, baseOrigin = 'https://duckduckgo.com'): string | null {
   let h = decodeEntities(href).trim();
   if (h.startsWith('//')) h = `https:${h}`;
-  else if (h.startsWith('/')) h = `https://duckduckgo.com${h}`;
+  else if (h.startsWith('/')) h = `${baseOrigin}${h}`;
   try {
     const url = new URL(h);
     if (/(^|\.)duckduckgo\.com$/i.test(url.hostname) && url.pathname.startsWith('/l/')) {
       const target = url.searchParams.get('uddg');
       if (target) return decodeURIComponent(target);
     }
+    if (/(^|\.)bing\.com$/i.test(url.hostname) && url.pathname.startsWith('/ck/')) {
+      const uParam = url.searchParams.get('u');
+      if (uParam?.startsWith('a1')) {
+        const decoded = Buffer.from(uParam.slice(2), 'base64url').toString('utf8');
+        if (/^https?:\/\//i.test(decoded)) return decoded;
+      }
+    }
     if (url.protocol === 'http:' || url.protocol === 'https:') return url.toString();
   } catch {
     // ignore malformed result links
   }
   return null;
+}
+
+/** Optional commercial API providers if keys are configured. */
+async function optionalApiSearch(query: string, num: number): Promise<WebSearchResult[] | null> {
+  const tavilyKey = process.env.TAVILY_API_KEY?.trim();
+  if (tavilyKey) {
+    const res = await fetch('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: tavilyKey, query, max_results: num, search_depth: 'basic' }),
+      signal: timeoutSignal(12_000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { results?: Array<{ url: string; title?: string; content?: string; published_date?: string }> };
+      const out = (data.results ?? [])
+        .filter((r) => r.url)
+        .slice(0, num)
+        .map((r, i) => ({
+          url: r.url,
+          title: r.title || safeHost(r.url) || r.url,
+          snippet: (r.content ?? '').slice(0, 600),
+          hostName: safeHost(r.url),
+          date: r.published_date ?? '',
+          rank: i,
+        }));
+      if (out.length > 0) return out;
+    }
+  }
+
+  const braveKey = process.env.BRAVE_SEARCH_API_KEY?.trim();
+  if (braveKey) {
+    const res = await fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${num}`, {
+      headers: { 'X-Subscription-Token': braveKey, Accept: 'application/json' },
+      signal: timeoutSignal(12_000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { web?: { results?: Array<{ url: string; title?: string; description?: string; age?: string }> } };
+      const out = (data.web?.results ?? [])
+        .filter((r) => r.url)
+        .slice(0, num)
+        .map((r, i) => ({
+          url: r.url,
+          title: r.title || safeHost(r.url) || r.url,
+          snippet: stripTags(r.description ?? '').slice(0, 600),
+          hostName: safeHost(r.url),
+          date: r.age ?? '',
+          rank: i,
+        }));
+      if (out.length > 0) return out;
+    }
+  }
+  return null;
+}
+
+/** Bing XML RSS search — reliable on cloud datacenter IPs (Vercel/AWS) without JS/CAPTCHA gates. */
+async function bingRssSearch(query: string, num: number): Promise<WebSearchResult[]> {
+  const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&mkt=en-US`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': BROWSER_UA, Accept: 'application/rss+xml, application/xml, text/xml', 'Accept-Language': 'en-US,en;q=0.9' },
+    signal: timeoutSignal(12_000),
+    redirect: 'follow',
+  });
+  if (!res.ok) throw new Error(`Bing RSS failed (${res.status})`);
+  const xml = await res.text();
+  const items = xml.match(/<item>[\s\S]*?<\/item>/gi) ?? [];
+  const out: WebSearchResult[] = [];
+  const seen = new Set<string>();
+
+  for (const item of items) {
+    const rawLink = /<link>([\s\S]*?)<\/link>/i.exec(item)?.[1] ?? '';
+    const target = unwrapSearchUrl(rawLink, 'https://www.bing.com');
+    if (!target || seen.has(target)) continue;
+    const hostName = safeHost(target);
+    if (!hostName || /bing\.com$/i.test(hostName)) continue;
+    seen.add(target);
+    const title = stripTags(/<title>([\s\S]*?)<\/title>/i.exec(item)?.[1] ?? '') || hostName;
+    const snippet = stripTags(/<description>([\s\S]*?)<\/description>/i.exec(item)?.[1] ?? '');
+    const pubDate = stripTags(/<pubDate>([\s\S]*?)<\/pubDate>/i.exec(item)?.[1] ?? '');
+    out.push({ url: target, title, snippet, hostName, date: pubDate, rank: out.length });
+    if (out.length >= num) break;
+  }
+  if (out.length === 0) throw new Error('Bing RSS returned no results');
+  return out;
+}
+
+/** Keyless web search using DuckDuckGo Lite / HTML endpoints. */
+async function duckDuckGoLiteSearch(query: string, num: number): Promise<WebSearchResult[]> {
+  const url = `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', 'Accept-Language': 'en-US,en;q=0.9' },
+    signal: timeoutSignal(10_000),
+    redirect: 'follow',
+  });
+  if (!res.ok) throw new Error(`DDG Lite failed (${res.status})`);
+  const html = await res.text();
+  const anchors = html.match(/<a\b[^>]*class=['"][^'"]*result-link[^'"]*['"][^>]*>[\s\S]*?<\/a>/gi) ?? [];
+  const snippets = Array.from(html.matchAll(/<td\b[^>]*class=['"][^'"]*result-snippet[^'"]*['"][^>]*>([\s\S]*?)<\/td>/gi), (m) => stripTags(m[1]));
+
+  const out: WebSearchResult[] = [];
+  const seen = new Set<string>();
+  for (const [i, anchor] of anchors.entries()) {
+    const href = /href=['"]([^'"]+)['"]/i.exec(anchor)?.[1];
+    if (!href) continue;
+    const target = unwrapSearchUrl(href);
+    if (!target || seen.has(target)) continue;
+    const hostName = safeHost(target);
+    if (!hostName || /duckduckgo\.com$/i.test(hostName)) continue;
+    seen.add(target);
+    out.push({
+      url: target,
+      title: stripTags(anchor.replace(/^<a\b[^>]*>/i, '').replace(/<\/a>$/i, '')) || hostName,
+      snippet: snippets[i] ?? '',
+      hostName,
+      date: '',
+      rank: out.length,
+    });
+    if (out.length >= num) break;
+  }
+  if (out.length === 0) throw new Error('DDG Lite returned no results');
+  return out;
 }
 
 /** Keyless web search using DuckDuckGo HTML endpoints. */
@@ -247,7 +384,7 @@ async function duckDuckGoSearch(query: string, num: number, recencyDays?: number
   const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}${df}`;
   const res = await fetch(url, {
     headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', 'Accept-Language': 'en-US,en;q=0.9' },
-    signal: timeoutSignal(20_000),
+    signal: timeoutSignal(10_000),
     redirect: 'follow',
   });
   if (!res.ok) throw new Error(`Web search failed (${res.status})`);
@@ -262,14 +399,9 @@ async function duckDuckGoSearch(query: string, num: number, recencyDays?: number
   for (const [i, anchor] of anchors.entries()) {
     const href = /href="([^"]+)"/i.exec(anchor)?.[1];
     if (!href) continue;
-    const target = unwrapDdgUrl(href);
+    const target = unwrapSearchUrl(href);
     if (!target || seen.has(target)) continue;
-    let hostName = '';
-    try {
-      hostName = new URL(target).hostname.replace(/^www\./, '');
-    } catch {
-      // ignore
-    }
+    const hostName = safeHost(target);
     if (!hostName || /duckduckgo\.com$/i.test(hostName)) continue;
     seen.add(target);
     out.push({
@@ -286,9 +418,83 @@ async function duckDuckGoSearch(query: string, num: number, recencyDays?: number
   return out;
 }
 
+/** Mojeek HTML fallback — independent UK search index, friendly to cloud IPs. */
+async function mojeekSearch(query: string, num: number): Promise<WebSearchResult[]> {
+  const url = `https://www.mojeek.com/search?q=${encodeURIComponent(query)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', 'Accept-Language': 'en-US,en;q=0.9' },
+    signal: timeoutSignal(10_000),
+    redirect: 'follow',
+  });
+  if (!res.ok) throw new Error(`Mojeek failed (${res.status})`);
+  const html = await res.text();
+  const blocks = html.match(/<li\b[^>]*class="[^"]*result[^"]*"[^>]*>[\s\S]*?<\/li>/gi) ?? [];
+  const out: WebSearchResult[] = [];
+  const seen = new Set<string>();
+  for (const blk of blocks) {
+    const aMatch = /<a\b[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(blk);
+    if (!aMatch) continue;
+    const target = unwrapSearchUrl(aMatch[1]);
+    if (!target || seen.has(target)) continue;
+    const hostName = safeHost(target);
+    if (!hostName || /mojeek\.com$/i.test(hostName)) continue;
+    seen.add(target);
+    const title = stripTags(aMatch[2]) || hostName;
+    const snippet = stripTags(/<p\b[^>]*class="[^"]*s[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(blk)?.[1] ?? '');
+    out.push({ url: target, title, snippet, hostName, date: '', rank: out.length });
+    if (out.length >= num) break;
+  }
+  if (out.length === 0) throw new Error('Mojeek returned no results');
+  return out;
+}
+
+/** Wikipedia OpenSearch API fallback — reliable official JSON API for factual/concept lookups. */
+async function wikipediaSearch(query: string, num: number): Promise<WebSearchResult[]> {
+  const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${num}&format=json&utf8=1`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': WIKI_UA, Accept: 'application/json' },
+    signal: timeoutSignal(10_000),
+  });
+  if (!res.ok) throw new Error(`Wikipedia failed (${res.status})`);
+  const data = (await res.json()) as {
+    query?: { search?: Array<{ title: string; pageid: number; snippet?: string; timestamp?: string }> };
+  };
+  const items = data.query?.search ?? [];
+  if (items.length === 0) throw new Error('Wikipedia returned no results');
+  return items.slice(0, num).map((item, i) => ({
+    url: `https://en.wikipedia.org/wiki/${encodeURIComponent(item.title.replace(/\s+/g, '_'))}`,
+    title: `${item.title} — Wikipedia`,
+    snippet: stripTags(item.snippet ?? ''),
+    hostName: 'en.wikipedia.org',
+    date: item.timestamp ? item.timestamp.slice(0, 10) : '',
+    rank: i,
+  }));
+}
+
 export async function webSearch(query: string, num = 6, recencyDays?: number): Promise<WebSearchResult[]> {
   const capped = Math.min(Math.max(num, 1), 20);
-  return withRetry(() => duckDuckGoSearch(query, capped, recencyDays), 'Web search failed');
+  const apiRes = await optionalApiSearch(query, capped).catch(() => null);
+  if (apiRes && apiRes.length > 0) return apiRes;
+
+  // Cascade across cloud-resilient providers so a single datacenter 403/CAPTCHA never breaks search.
+  const engines: Array<() => Promise<WebSearchResult[]>> = [
+    () => bingRssSearch(query, capped),
+    () => duckDuckGoSearch(query, capped, recencyDays),
+    () => duckDuckGoLiteSearch(query, capped),
+    () => mojeekSearch(query, capped),
+    () => wikipediaSearch(query, capped),
+  ];
+
+  let lastErr: unknown = null;
+  for (const runEngineFn of engines) {
+    try {
+      const results = await runEngineFn();
+      if (results.length > 0) return results;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw normalizeErrorFallback(lastErr ?? new Error('No web results returned'), 'Web search failed');
 }
 
 // ---------- real page reading ----------

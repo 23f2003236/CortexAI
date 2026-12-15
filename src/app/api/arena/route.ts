@@ -5,7 +5,7 @@ import { MODELS, DEFAULT_MODEL, UTILITY_MODEL } from '@/lib/providers/registry';
 import { recordUsage } from '@/lib/titles';
 import { z } from 'zod';
 
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * Arena mode: the same prompt goes to two models in parallel, and each answer

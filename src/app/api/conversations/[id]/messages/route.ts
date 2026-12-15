@@ -12,7 +12,7 @@ import { resolvePath } from '@/lib/storage';
 import type { ImageForAnalysis } from '@/lib/vision';
 import { z } from 'zod';
 
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const bodySchema = z.object({
   // Empty only when continueMessageId is supplied.
@@ -302,6 +302,27 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           ]
         : baseSystemParts;
 
+      let streamedContent = isContinue && continueTarget ? continueTarget.content : '';
+      let streamedThinking = isContinue && continueTarget?.thinking ? continueTarget.thinking : '';
+      let lastCheckpointAt = 0;
+      let checkpointChain = Promise.resolve();
+
+      const flushCheckpoint = (force = false) => {
+        const now = Date.now();
+        if (!force && now - lastCheckpointAt < 2500) return;
+        lastCheckpointAt = now;
+        const contentSnapshot = streamedContent;
+        const thinkingSnapshot = streamedThinking ? streamedThinking.slice(0, 20_000) : null;
+        checkpointChain = checkpointChain
+          .then(() =>
+            prisma.conversationMessage.update({
+              where: { id: assistantMessage.id },
+              data: { content: contentSnapshot, thinking: thinkingSnapshot },
+            }),
+          )
+          .catch(() => {}) as Promise<void>;
+      };
+
       engineResult = await runEngine(
         {
           userContent: isContinue ? userMessage.content : isRegenOnly || reviseMessageId ? (historyRows[historyRows.length - 1]?.content ?? content) : content,
@@ -320,11 +341,23 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           userId: user.id,
           signal,
         },
-        (e: EngineEvent) => send(e as unknown as Record<string, unknown>),
+        (e: EngineEvent) => {
+          if (e.type === 'delta') {
+            streamedContent += e.text;
+            flushCheckpoint(false);
+          } else if (e.type === 'thinking') {
+            streamedThinking += e.text;
+            flushCheckpoint(false);
+          }
+          send(e as unknown as Record<string, unknown>);
+        },
       );
+      await checkpointChain;
 
       // ---------- artifact handling (supports multiple artifacts per turn) ----------
-      const parsedArt = parseArtifactTags(engineResult.content);
+      const parsedArt = parseArtifactTags(engineResult.content, {
+        recoverUnclosed: engineResult.stopped || engineResult.truncated,
+      });
       const createdArtifacts: Array<{ id: string; title: string; type: string; version: number }> = [];
       for (const parsedItem of parsedArt.artifacts) {
         const created = await createArtifactFromParsed(parsedItem, {
@@ -339,6 +372,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       // ---------- persist final content ----------
       const priorContent = isContinue && continueTarget ? continueTarget.content : '';
       const finalContent = isContinue ? joinContinuation(priorContent, parsedArt.content) : parsedArt.content;
+      const effectiveError =
+        engineResult.error ??
+        (!finalContent.trim() && createdArtifacts.length === 0
+          ? 'The model completed without returning visible output. Please retry or lower Effort.'
+          : null);
       const priorMeta = parseMessageMeta(continueTarget?.meta);
       const priorTokensIn = typeof priorMeta.tokensIn === 'number' ? priorMeta.tokensIn : 0;
       const priorTokensOut = typeof priorMeta.tokensOut === 'number' ? priorMeta.tokensOut : 0;
@@ -357,7 +395,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         data: {
           content: finalContent,
           thinking: combinedThinking,
-          error: engineResult.error ? engineResult.error.slice(0, 500) : null,
+          error: effectiveError ? effectiveError.slice(0, 500) : null,
           model: engineResult.model,
           effort: isContinue ? (continueTarget?.effort ?? null) : (effort ?? null),
           stopped: engineResult.stopped,
