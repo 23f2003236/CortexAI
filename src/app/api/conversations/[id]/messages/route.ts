@@ -171,6 +171,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   const isRegenOnly = Boolean(regenerate) && !reviseMessageId && historyRows[historyRows.length - 1]?.role === 'user' && historyRows[historyRows.length - 1]?.content === content;
 
+  // Lock the conversation model once at least one message already exists;
+  // effort remains adjustable on every turn.
+  const firstAssistantModel = historyRows.find((m) => m.role === 'assistant' && m.model)?.model ?? null;
+  const existingModelLock = historyRows.length > 0 ? (conversation.model || firstAssistantModel) : null;
+  const effectiveModel = existingModelLock ?? model ?? conversation.model ?? conversation.assistant?.model ?? null;
+
   // ---------- persist user message (unless continue / pure regenerate) ----------
   let userMessage;
   if (isContinue) {
@@ -185,12 +191,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     }
   } else {
     userMessage = await prisma.conversationMessage.create({
-      data: { conversationId, role: 'user', content, model: model ?? null, effort: effort ?? null },
+      data: { conversationId, role: 'user', content, model: effectiveModel, effort: effort ?? null },
     });
     if (attachmentIds?.length) {
       await prisma.attachment.updateMany({ where: { id: { in: attachmentIds }, userId: user.id, conversationId }, data: { messageId: userMessage.id } });
     }
-    await prisma.conversation.update({ where: { id: conversationId }, data: { model: model ?? conversation.model, effort: effort ?? conversation.effort } });
+    await prisma.conversation.update({ where: { id: conversationId }, data: { model: effectiveModel, effort: effort ?? conversation.effort } });
   }
 
   // ---------- history for the model ----------
@@ -257,11 +263,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   const assistantMessage = isContinue && continueTarget
     ? continueTarget
     : await prisma.conversationMessage.create({
-        data: { conversationId, role: 'assistant', content: '', model: model ?? null, effort: effort ?? null },
+        data: { conversationId, role: 'assistant', content: '', model: effectiveModel ?? null, effort: effort ?? null },
       });
 
   return sseStream(async (send, signal) => {
     let engineResult: Awaited<ReturnType<typeof runEngine>> | null = null;
+    let streamedContent = isContinue && continueTarget ? continueTarget.content : '';
+    let streamedThinking = isContinue && continueTarget?.thinking ? continueTarget.thinking : '';
+    let lastCheckpointAt = 0;
+    let checkpointChain = Promise.resolve();
     try {
       send({ type: 'start', userMessageId: userMessage.id, assistantMessageId: assistantMessage.id, continue: isContinue });
 
@@ -302,11 +312,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           ]
         : baseSystemParts;
 
-      let streamedContent = isContinue && continueTarget ? continueTarget.content : '';
-      let streamedThinking = isContinue && continueTarget?.thinking ? continueTarget.thinking : '';
-      let lastCheckpointAt = 0;
-      let checkpointChain = Promise.resolve();
-
       const flushCheckpoint = (force = false) => {
         const now = Date.now();
         if (!force && now - lastCheckpointAt < 2500) return;
@@ -333,8 +338,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           research: isContinue ? false : Boolean(research),
           codeInterpreter: isContinue ? false : Boolean(codeInterpreter),
           connectorIds: isContinue ? [] : connectorIds,
-          effort: isContinue ? (continueTarget?.effort ?? conversation.effort) : (effort ?? conversation.effort ?? conversation.assistant?.effort),
-          model: isContinue ? (continueTarget?.model ?? conversation.model) : (model ?? conversation.model ?? conversation.assistant?.model),
+          effort: isContinue ? (effort ?? continueTarget?.effort ?? conversation.effort) : (effort ?? conversation.effort ?? conversation.assistant?.effort),
+          model: isContinue ? (existingModelLock ?? continueTarget?.model ?? effectiveModel) : effectiveModel,
           systemParts,
           knowledgeContext,
           continueFrom: isContinue ? continueTarget!.content : null,
@@ -354,10 +359,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       );
       await checkpointChain;
 
-      // ---------- artifact handling (supports multiple artifacts per turn) ----------
-      const parsedArt = parseArtifactTags(engineResult.content, {
-        recoverUnclosed: engineResult.stopped || engineResult.truncated,
-      });
+      // ---------- artifact handling (supports multiple artifacts per turn; recover unclosed blocks) ----------
+      const parsedArt = parseArtifactTags(engineResult.content, { recoverUnclosed: true });
       const createdArtifacts: Array<{ id: string; title: string; type: string; version: number }> = [];
       for (const parsedItem of parsedArt.artifacts) {
         const created = await createArtifactFromParsed(parsedItem, {
@@ -369,6 +372,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       }
       const artifactInfo = createdArtifacts[0] ?? null;
 
+      // Emit artifact readiness immediately so the client doesn't wait for memory/title calls.
+      const priorMeta = parseMessageMeta(continueTarget?.meta);
+      const priorArtifacts = Array.isArray(priorMeta.artifacts)
+        ? (priorMeta.artifacts as Array<{ id: string; title: string; type: string; version: number }>)
+        : [];
+      const allArtifacts = [...priorArtifacts, ...createdArtifacts];
+      if (allArtifacts.length > 0) {
+        send({ type: 'artifacts_ready', artifact: artifactInfo, artifacts: allArtifacts });
+      }
+
       // ---------- persist final content ----------
       const priorContent = isContinue && continueTarget ? continueTarget.content : '';
       const finalContent = isContinue ? joinContinuation(priorContent, parsedArt.content) : parsedArt.content;
@@ -377,18 +390,21 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         (!finalContent.trim() && createdArtifacts.length === 0
           ? 'The model completed without returning visible output. Please retry or lower Effort.'
           : null);
-      const priorMeta = parseMessageMeta(continueTarget?.meta);
       const priorTokensIn = typeof priorMeta.tokensIn === 'number' ? priorMeta.tokensIn : 0;
       const priorTokensOut = typeof priorMeta.tokensOut === 'number' ? priorMeta.tokensOut : 0;
-      const priorArtifacts = Array.isArray(priorMeta.artifacts)
-        ? (priorMeta.artifacts as Array<{ id: string; title: string; type: string; version: number }>)
-        : [];
-      const allArtifacts = [...priorArtifacts, ...createdArtifacts];
       const combinedThinking = isContinue
         ? [continueTarget?.thinking, engineResult.thinking].filter(Boolean).join('\n\n').slice(0, 20_000) || null
         : engineResult.thinking
           ? engineResult.thinking.slice(0, 20_000)
           : null;
+
+      // Lock conversation.model to the resolved concrete model on the first completed turn.
+      if (!conversation.model && engineResult.model) {
+        await prisma.conversation.update({
+          where: { id: conversationId },
+          data: { model: engineResult.model },
+        }).catch(() => {});
+      }
 
       await prisma.conversationMessage.update({
         where: { id: assistantMessage.id },
@@ -397,7 +413,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           thinking: combinedThinking,
           error: effectiveError ? effectiveError.slice(0, 500) : null,
           model: engineResult.model,
-          effort: isContinue ? (continueTarget?.effort ?? null) : (effort ?? null),
+          effort: effort ?? (isContinue ? (continueTarget?.effort ?? null) : null),
           stopped: engineResult.stopped,
           meta: JSON.stringify({
             ...priorMeta,
@@ -456,24 +472,30 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       await recordUsage(user.id, research ? 'research' : imageAtts.length > 0 ? 'vision' : 'chat', engineResult.model, engineResult.tokensIn, engineResult.tokensOut);
       if (webSearch) await recordUsage(user.id, 'search');
 
-      // ---------- automatic memory ----------
-      if (!signal.aborted) {
-        const savedMemories = await Promise.race([
-          memoryPromise,
-          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 6000)),
-        ]);
-        if (savedMemories.length > 0) send({ type: 'memory', memories: savedMemories });
-      }
-
-      // ---------- auto title ----------
+      // ---------- automatic memory + auto title (in parallel, tight cap so SSE closes fast) ----------
       let title: string | null = null;
-      const conv = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { title: true } });
-      if (!isContinue && conv && (conv.title === 'New conversation' || !conv.title)) {
-        title = await generateConversationTitle(content, finalContent.slice(0, 500), signal, (usage) => {
-          void recordUsage(user.id, 'title', undefined, usage.prompt, usage.completion);
-        });
-        await prisma.conversation.update({ where: { id: conversationId }, data: { title } });
-      }
+      const [savedMemories, nextTitle] = await Promise.all([
+        !signal.aborted
+          ? Promise.race([memoryPromise, new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 2500))])
+          : Promise.resolve<string[]>([]),
+        (async () => {
+          const conv = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { title: true } });
+          if (!isContinue && conv && (conv.title === 'New conversation' || !conv.title)) {
+            const t = await Promise.race([
+              generateConversationTitle(content, finalContent.slice(0, 500), signal, (usage) => {
+                void recordUsage(user.id, 'title', undefined, usage.prompt, usage.completion);
+              }),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+            ]);
+            const resolvedTitle = t || (content.trim().slice(0, 60) || 'New conversation');
+            await prisma.conversation.update({ where: { id: conversationId }, data: { title: resolvedTitle } }).catch(() => {});
+            return resolvedTitle;
+          }
+          return null;
+        })(),
+      ]);
+      if (savedMemories.length > 0) send({ type: 'memory', memories: savedMemories });
+      title = nextTitle;
 
       send({
         type: 'done',
@@ -491,26 +513,52 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         continued: isContinue,
       });
     } catch (e) {
-      // Persist whatever we have so the conversation is never corrupted
-      const partial = engineResult?.content ?? '';
+      await checkpointChain.catch(() => {});
+      // Persist whatever we streamed so partial text & artifacts are never lost.
+      const rawPartial = engineResult?.content ?? (isContinue && continueTarget ? streamedContent.slice(continueTarget.content.length) : streamedContent);
       const failure = e instanceof Error ? e.message.slice(0, 300) : 'Stream failed';
+      const parsedPartial = parseArtifactTags(rawPartial, { recoverUnclosed: true });
+      const recoveredArts: Array<{ id: string; title: string; type: string; version: number }> = [];
+      for (const item of parsedPartial.artifacts) {
+        const created = await createArtifactFromParsed(item, {
+          userId: user.id,
+          conversationId,
+          projectId: conversation.projectId ?? null,
+        }).catch(() => null);
+        if (created) recoveredArts.push(created);
+      }
+      const cleanPartial = parsedPartial.content;
+
       if (isContinue) {
-        // Never delete the original answer when a continuation fails.
         const prior = continueTarget?.content ?? '';
         await prisma.conversationMessage.update({
           where: { id: assistantMessage.id },
-          data: { content: joinContinuation(prior, partial), stopped: true, error: failure },
+          data: {
+            content: joinContinuation(prior, cleanPartial),
+            stopped: true,
+            error: failure,
+            ...(recoveredArts.length > 0 ? { meta: JSON.stringify({ artifact: recoveredArts[0], artifacts: recoveredArts }) } : {}),
+          },
         }).catch(() => {});
-      } else if (partial) {
+      } else if (cleanPartial || recoveredArts.length > 0) {
         await prisma.conversationMessage.update({
           where: { id: assistantMessage.id },
-          data: { content: partial, stopped: true, error: failure },
+          data: {
+            content: cleanPartial,
+            thinking: streamedThinking ? streamedThinking.slice(0, 20_000) : null,
+            stopped: true,
+            error: failure,
+            ...(recoveredArts.length > 0 ? { meta: JSON.stringify({ artifact: recoveredArts[0], artifacts: recoveredArts }) } : {}),
+          },
         }).catch(() => {});
       } else {
         await prisma.conversationMessage.delete({ where: { id: assistantMessage.id } }).catch(() => {});
       }
+      if (recoveredArts.length > 0) {
+        send({ type: 'artifacts_ready', artifact: recoveredArts[0], artifacts: recoveredArts });
+      }
       send({ type: 'error', message: e instanceof Error ? e.message : 'Stream failed' });
-      send({ type: 'done', messageId: assistantMessage.id, failed: true, truncated: false });
+      send({ type: 'done', messageId: assistantMessage.id, failed: true, truncated: Boolean(cleanPartial || recoveredArts.length > 0) });
     }
   }, req.signal);
 }

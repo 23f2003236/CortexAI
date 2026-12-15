@@ -108,6 +108,37 @@ function mapServerMessage(m: Record<string, unknown>): UiMessage {
   };
 }
 
+function computeContextTokens(msgs: UiMessage[]): number {
+  const chars = msgs.reduce((sum, m) => sum + m.content.length + (m.thinking?.length ?? 0), 0);
+  const charEst = Math.ceil(chars / 4);
+  const reportedTurnMax = msgs.reduce((mx, m) => {
+    const meta = m.meta as { tokensIn?: number; tokensOut?: number } | null | undefined;
+    const inTok = typeof meta?.tokensIn === "number" ? meta.tokensIn : 0;
+    const outTok = typeof meta?.tokensOut === "number" ? meta.tokensOut : 0;
+    return Math.max(mx, inTok + outTok);
+  }, 0);
+  return Math.max(charEst, reportedTurnMax);
+}
+
+function readStoredPeakTokens(convKey: string | null): number {
+  if (!convKey || typeof window === "undefined") return 0;
+  try {
+    const n = Number(sessionStorage.getItem(`cortex_ctx_peak_${convKey}`));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStoredPeakTokens(convKey: string | null, tokens: number) {
+  if (!convKey || typeof window === "undefined" || tokens <= 0) return;
+  try {
+    sessionStorage.setItem(`cortex_ctx_peak_${convKey}`, String(tokens));
+  } catch {
+    // storage may be unavailable
+  }
+}
+
 export function ConversationView({ mode, conversation, initialMessages = [], initialNextCursor = null, projectName, navigateOnCreate = true, autoLoad = false, onCreated, assistant = null }: ConversationViewProps) {
   const router = useRouter();
   const { toast } = useToast();
@@ -138,11 +169,19 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
   const [branchesOpen, setBranchesOpen] = useState(false);
   const [branches, setBranches] = useState<Array<{ id: string; name: string; createdAt: string }>>([]);
   const [branchesLoading, setBranchesLoading] = useState(false);
+  const [peakTokens, setPeakTokens] = useState<number>(() =>
+    Math.max(computeContextTokens(initialMessages), readStoredPeakTokens(conversation?.id ?? null)),
+  );
 
-  const handleSettingsChange = useCallback((settings: { model: string; effort: string }) => {
-    setModel(settings.model);
-    setEffort(settings.effort);
-  }, []);
+  const isModelLocked = !incognito && messages.length > 0;
+
+  const handleSettingsChange = useCallback(
+    (settings: { model: string; effort: string }) => {
+      setModel((prev) => (!incognito && messages.length > 0 && prev ? prev : settings.model));
+      setEffort(settings.effort);
+    },
+    [incognito, messages.length],
+  );
 
   const composerRef = useRef<ComposerHandle>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -150,6 +189,8 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
   const streamingIdRef = useRef<string | null>(null);
   const loadedRef = useRef<string | null>(null);
   const lastArtifactRef = useRef<{ id: string; title: string; type: string; version: number } | null>(null);
+  const deltaBufRef = useRef<{ id: string; delta: string; thinking: string } | null>(null);
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = messagesRef.current;
@@ -205,11 +246,18 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
     fetch(`/api/conversations/${id}?limit=100`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error("Could not load conversation"))))
       .then((d) => {
-        setMessages((d.messages ?? []).map(mapServerMessage));
+        const mapped = (d.messages ?? []).map(mapServerMessage) as UiMessage[];
+        setMessages(mapped);
         setNextCursor(d.nextCursor ?? null);
         if (d.conversation?.title) setTitle(String(d.conversation.title));
         if (d.conversation?.model) setModel(String(d.conversation.model));
         if (d.conversation?.effort) setEffort(String(d.conversation.effort));
+        const loadedTokens = computeContextTokens(mapped);
+        setPeakTokens((prev) => {
+          const next = Math.max(prev, loadedTokens, readStoredPeakTokens(id));
+          writeStoredPeakTokens(id, next);
+          return next;
+        });
         setExistingImageCount(
           (d.messages ?? []).flatMap((m: { attachments?: Array<{ kind: string }> }) => (m.attachments ?? []).filter((a) => a.kind === "image")).length,
         );
@@ -287,26 +335,50 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
     });
   }, []);
 
-  const appendDelta = useCallback((id: string, text: string) => {
+  const flushStreamBuffers = useCallback(() => {
+    if (flushTimerRef.current) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const buf = deltaBufRef.current;
+    if (!buf || (!buf.delta && !buf.thinking)) return;
+    deltaBufRef.current = null;
     setMessages((prev) => {
-      const idx = prev.findIndex((m) => m.id === id);
+      const idx = prev.findIndex((m) => m.id === buf.id);
       if (idx === -1) return prev;
       const next = [...prev];
-      next[idx] = { ...next[idx], content: next[idx].content + text };
+      next[idx] = {
+        ...next[idx],
+        content: buf.delta ? next[idx].content + buf.delta : next[idx].content,
+        thinking: buf.thinking ? (next[idx].thinking ?? "") + buf.thinking : next[idx].thinking,
+      };
       return next;
     });
   }, []);
 
-  // Reasoning tokens arrive as incremental deltas, exactly like content. Keep
-  // appending instead of overwriting so the live panel shows the full trace.
-  const appendThinking = useCallback((id: string, text: string) => {
-    setMessages((prev) => {
-      const idx = prev.findIndex((m) => m.id === id);
-      if (idx === -1) return prev;
-      const next = [...prev];
-      next[idx] = { ...next[idx], thinking: (next[idx].thinking ?? "") + text };
-      return next;
-    });
+  const queueStreamChunk = useCallback(
+    (id: string, kind: "delta" | "thinking", text: string) => {
+      if (!text) return;
+      const cur = deltaBufRef.current;
+      if (!cur || cur.id !== id) {
+        if (cur) flushStreamBuffers();
+        deltaBufRef.current = { id, delta: kind === "delta" ? text : "", thinking: kind === "thinking" ? text : "" };
+      } else {
+        if (kind === "delta") cur.delta += text;
+        else cur.thinking += text;
+      }
+      if (!flushTimerRef.current) {
+        flushTimerRef.current = setTimeout(() => {
+          flushTimerRef.current = null;
+          flushStreamBuffers();
+        }, 45);
+      }
+    },
+    [flushStreamBuffers],
+  );
+
+  useEffect(() => () => {
+    if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
   }, []);
 
   // ---------- SSE reader ----------
@@ -353,9 +425,9 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
           setStatus({ stage: ev.stage as string, label: ev.label as string, detail: ev.detail as string | undefined });
         } else if (type === "delta") {
           setStatus(null);
-          appendDelta(assistantId, String(ev.text ?? ""));
+          queueStreamChunk(assistantId, "delta", String(ev.text ?? ""));
         } else if (type === "thinking") {
-          appendThinking(assistantId, String(ev.text ?? ""));
+          queueStreamChunk(assistantId, "thinking", String(ev.text ?? ""));
         } else if (type === "sources") {
           upsertMessage(assistantId, { sources: ev.sources as UiSource[] });
         } else if (type === "codeRun") {
@@ -370,7 +442,45 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
           const meta = (ev.meta as Record<string, unknown>) ?? {};
           upsertMessage(assistantId, { meta });
           if (meta.thinking) upsertMessage(assistantId, { thinking: String(meta.thinking) });
+        } else if (type === "artifacts_ready") {
+          flushStreamBuffers();
+          const readyList = Array.isArray(ev.artifacts)
+            ? (ev.artifacts as Array<{ id: string; title: string; type: string; version: number }>)
+            : ev.artifact
+              ? [ev.artifact as { id: string; title: string; type: string; version: number }]
+              : [];
+          if (readyList.length > 0) {
+            const primary = readyList[0];
+            lastArtifactRef.current = primary;
+            upsertMessage(assistantId, { artifact: primary, artifacts: readyList });
+            setConversationArtifacts((prev) => {
+              const added = readyList
+                .filter((info) => !prev.some((a) => a.id === info.id))
+                .map((info) => ({ ...info, currentVersion: info.version, updatedAt: new Date().toISOString() }));
+              return added.length > 0 ? [...added, ...prev] : prev;
+            });
+            fetch(`/api/artifacts/${primary.id}`)
+              .then((r) => r.json())
+              .then((d) => {
+                if (d.artifact) {
+                  setArtifact({
+                    ...d.artifact,
+                    content: d.artifact.versions?.[0]?.content ?? "",
+                    versions: d.artifact.versions,
+                    hasActiveShare: d.hasActiveShare,
+                  });
+                  toast(
+                    readyList.length > 1
+                      ? `${readyList.length} artifacts created`
+                      : `Artifact created: ${primary.title}`,
+                    "success",
+                  );
+                }
+              })
+              .catch(() => {});
+          }
         } else if (type === "error") {
+          flushStreamBuffers();
           sawError = true;
           toast(String(ev.message ?? "Generation failed"), "error");
           upsertMessage(assistantId, { error: String(ev.message ?? "Generation failed") });
@@ -384,6 +494,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             window.dispatchEvent(new Event("cortex:memories-updated"));
           }
         } else if (type === "done") {
+          flushStreamBuffers();
           sawDone = true;
           if (ev.title) setTitle(String(ev.title));
           if (ev.codeRun) {
@@ -411,7 +522,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             : ev.artifact
               ? [ev.artifact as { id: string; title: string; type: string; version: number }]
               : [];
-          if (doneArtifacts.length > 0) {
+          if (doneArtifacts.length > 0 && lastArtifactRef.current?.id !== doneArtifacts[0].id) {
             const primary = doneArtifacts[0];
             lastArtifactRef.current = primary;
             upsertMessage(assistantId, { artifact: primary, artifacts: doneArtifacts });
@@ -476,6 +587,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
       } catch (e) {
         if (!(e instanceof DOMException && e.name === "AbortError")) throw e;
       } finally {
+        flushStreamBuffers();
         streamingIdRef.current = null;
       }
       if (!sawDone && !sawError && !signal.aborted) {
@@ -487,7 +599,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
       }
       return { sawError, sawDone };
     },
-    [appendDelta, appendThinking, toast, upsertMessage]
+    [flushStreamBuffers, queueStreamChunk, toast, upsertMessage]
   );
 
   // ---------- send ----------
@@ -637,19 +749,28 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             if (convRes.ok) {
               const d = await convRes.json();
               const serverMsgs = (d.messages ?? []).map(mapServerMessage) as UiMessage[];
+              if (d.conversation?.model) setModel(String(d.conversation.model));
               if (!sawDone && !controller.signal.aborted && streamedSnapshot) {
                 const lastServer = serverMsgs[serverMsgs.length - 1];
-                if (lastServer && lastServer.role === "assistant" && !lastServer.content && !lastServer.error) {
+                if (lastServer && lastServer.role === "assistant" && (!lastServer.content || lastServer.content.length < streamedSnapshot.content.length || /<cortex[-_]artifact\b[^>]*>/i.test(lastServer.content)) && !lastServer.error) {
                   serverMsgs[serverMsgs.length - 1] = {
                     ...lastServer,
-                    content: streamedSnapshot.content,
+                    content: lastServer.content && lastServer.content.length >= streamedSnapshot.content.length ? lastServer.content : streamedSnapshot.content,
                     thinking: streamedSnapshot.thinking || lastServer.thinking,
                     stopped: true,
-                    truncated: Boolean(streamedSnapshot.content),
+                    truncated: true,
                     error: streamedSnapshot.error ?? "Response interrupted before finishing — press Continue or Retry.",
                   };
                 }
               }
+              const convKey = targetConvId;
+              const serverTok = computeContextTokens(serverMsgs);
+              const cachedTok = readStoredPeakTokens(convKey);
+              setPeakTokens((prev) => {
+                const next = Math.max(prev, serverTok, cachedTok);
+                writeStoredPeakTokens(convKey, next);
+                return next;
+              });
               setMessages(serverMsgs);
               setNextCursor(d.nextCursor ?? null);
               setExistingImageCount((d.messages ?? []).flatMap((m: { attachments?: Array<{ kind: string }> }) => (m.attachments ?? []).filter((a: { kind: string }) => a.kind === "image")).length);
@@ -988,13 +1109,14 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
   const orphanArtifacts = conversationArtifacts.filter((a) => !shownArtifactIds.has(a.id));
   const disclaimer = "CORTEX is an AI and can make mistakes.";
 
-  // Approximate live context usage: characters/4 is a safe token estimate for
-  // mixed English/code text. Images and system prompts add a little more, so
-  // the meter is deliberately labelled "approx".
-  const contextChars = messages.reduce((sum, m) => sum + m.content.length + (m.thinking?.length ?? 0), 0);
-  const contextTokens = Math.ceil(contextChars / 4);
-  const contextWindow = getModel(model === AUTO_MODEL ? null : model).contextWindow;
-  const contextPct = Math.min(100, Math.round((contextTokens / contextWindow) * 100));
+  // Monotonic context usage across turns & reloads: always pinned to the
+  // conversation's locked model and tracks the peak of reported provider
+  // tokens or character estimate so the percentage never drops backward.
+  const firstAssistantModel = messages.find((m) => m.role === "assistant" && m.model)?.model ?? null;
+  const pinnedContextModel = isModelLocked ? (conversation?.model || firstAssistantModel || model) : model;
+  const contextTokens = Math.max(peakTokens, computeContextTokens(messages));
+  const contextWindow = getModel(pinnedContextModel === AUTO_MODEL ? null : pinnedContextModel).contextWindow;
+  const contextPct = contextTokens > 0 ? Math.min(100, Math.max(1, Math.round((contextTokens / contextWindow) * 100))) : 0;
 
   return (
     <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
@@ -1254,9 +1376,10 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
                   onSettingsChange={handleSettingsChange}
                   existingImageCount={existingImageCount}
                   conversationId={convId}
-                  defaultModel={conversation?.model ?? (assistant ? (assistant.model ?? AUTO_MODEL) : undefined)}
-                  defaultEffort={conversation?.effort ?? assistant?.effort ?? undefined}
+                  defaultModel={model ?? conversation?.model ?? (assistant ? (assistant.model ?? AUTO_MODEL) : undefined)}
+                  defaultEffort={effort ?? conversation?.effort ?? assistant?.effort ?? undefined}
                   defaultWebSearch={assistant?.webSearch ?? false}
+                  modelLocked={isModelLocked}
                   autoFocus
                   placeholder={incognito ? "Ask privately — nothing is saved…" : assistant ? `Ask ${assistant.name} anything…` : "How can I help you today?"}
                 />
@@ -1353,6 +1476,15 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
                       onContinue={i === messages.length - 1 && m.role === "assistant" && !busy && !incognito ? handleContinue : undefined}
                       onBranch={!incognito && m.role === "assistant" && !busy ? handleBranch : undefined}
                       onSwitchVersion={!incognito && m.role === "assistant" && !busy ? handleSwitchVersion : undefined}
+                      conversationId={convId}
+                      onArtifactSaved={(msgId, saved) => {
+                        upsertMessage(msgId, { artifact: saved, artifacts: [saved] });
+                        setConversationArtifacts((prev) =>
+                          prev.some((a) => a.id === saved.id)
+                            ? prev
+                            : [{ ...saved, currentVersion: saved.version, updatedAt: new Date().toISOString() }, ...prev],
+                        );
+                      }}
                       ephemeral={incognito}
                     />
                   ))}
@@ -1398,9 +1530,10 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
                   onSettingsChange={handleSettingsChange}
                   existingImageCount={existingImageCount}
                   conversationId={convId}
-                  defaultModel={conversation?.model ?? (assistant ? (assistant.model ?? AUTO_MODEL) : undefined)}
-                  defaultEffort={conversation?.effort ?? assistant?.effort ?? undefined}
+                  defaultModel={model ?? conversation?.model ?? (assistant ? (assistant.model ?? AUTO_MODEL) : undefined)}
+                  defaultEffort={effort ?? conversation?.effort ?? assistant?.effort ?? undefined}
                   defaultWebSearch={assistant?.webSearch ?? false}
+                  modelLocked={isModelLocked}
                   autoFocus
                   placeholder={incognito ? "Incognito message — nothing is saved…" : assistant ? `Message ${assistant.name}…` : "Reply to CORTEX…"}
                 />

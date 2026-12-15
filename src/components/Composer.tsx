@@ -4,7 +4,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRe
 import Link from "next/link";
 import {
   ArrowUp, Square, Plus, Globe, Telescope, Mic, X, ChevronRight, ChevronLeft,
-  ChevronDown, RefreshCw, FileText, Loader2, Code2, Sparkles, AudioLines, Plug, Paperclip, Check,
+  ChevronDown, RefreshCw, FileText, Loader2, Code2, Sparkles, AudioLines, Plug, Paperclip, Check, Lock,
 } from "lucide-react";
 import { MODELS, getModel, AUTO_MODEL } from "@/lib/providers/registry";
 import { useToast } from "./Toast";
@@ -168,6 +168,8 @@ interface ComposerProps {
   defaultWebSearch?: boolean;
   autoFocus?: boolean;
   placeholder?: string;
+  /** Lock model selection once a conversation already has messages (effort remains adjustable). */
+  modelLocked?: boolean;
   /** Existing conversation id — enables immediate background uploads. Null on the new-chat screen (uploads start on send). */
   conversationId?: string | null;
   /** Notify the parent when the selected model/effort changes so edit and regenerate use them. */
@@ -191,7 +193,7 @@ export interface ComposerHandle {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
-  { mode, onSend, busy, onStop, existingImageCount = 0, defaultModel, defaultEffort, defaultWebSearch = false, autoFocus, placeholder, conversationId = null, onSettingsChange },
+  { mode, onSend, busy, onStop, existingImageCount = 0, defaultModel, defaultEffort, defaultWebSearch = false, autoFocus, placeholder, modelLocked = false, conversationId = null, onSettingsChange },
   ref,
 ) {
   const [content, setContent] = useState("");
@@ -203,6 +205,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const vadCleanup = useRef<(() => void) | null>(null);
   const [effort, setEffort] = useState(defaultEffort ?? "medium");
   const [model, setModel] = useState(defaultModel === AUTO_MODEL ? AUTO_MODEL : getModel(defaultModel).id);
+  const resolvedDefaultModel = defaultModel === AUTO_MODEL ? AUTO_MODEL : getModel(defaultModel).id;
+  const displayModel = modelLocked && defaultModel ? resolvedDefaultModel : model;
   const [modelOpen, setModelOpen] = useState(false);
   const [effortMenuOpen, setEffortMenuOpen] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
@@ -237,8 +241,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, [autoFocus]);
 
   useEffect(() => {
-    onSettingsChange?.({ model, effort });
-  }, [model, effort, onSettingsChange]);
+    onSettingsChange?.({ model: displayModel, effort });
+  }, [displayModel, effort, onSettingsChange]);
 
   useEffect(() => () => {
     vadCleanup.current?.();
@@ -517,7 +521,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       });
     },
     focus: () => taRef.current?.focus({ preventScroll: true }),
-    getSettings: () => ({ model, effort, webSearch, research, codeInterpreter, connectorIds: selectedConnectors }),
+    getSettings: () => ({ model: displayModel, effort, webSearch, research, codeInterpreter, connectorIds: selectedConnectors }),
   }));
 
   function removeAttachment(localId: string) {
@@ -602,7 +606,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 codeInterpreter,
                 connectorIds: mode === "normal" && selectedConnectors.length > 0 ? selectedConnectors : undefined,
                 effort,
-                model,
+                model: displayModel,
               });
               setContent("");
             } else {
@@ -685,7 +689,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       codeInterpreter,
       connectorIds: mode === "normal" && selectedConnectors.length > 0 ? selectedConnectors : undefined,
       effort,
-      model,
+      model: displayModel,
     });
     setContent("");
   }
@@ -1084,14 +1088,53 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               }}
               className="composer-pill"
               aria-label="Model and effort selection"
+              title={modelLocked ? "Model locked for this conversation — click to adjust reasoning effort" : "Select model and reasoning effort"}
             >
-              <span>{model === AUTO_MODEL ? "Auto" : (MODELS.find((m) => m.id === model)?.name ?? "Model")}</span>
+              {modelLocked && <Lock size={10} className="opacity-55 shrink-0" />}
+              <span>{displayModel === AUTO_MODEL ? "Auto" : (MODELS.find((m) => m.id === displayModel)?.name ?? "Model")}</span>
               <span className="text-[11px] capitalize opacity-70">{effort}</span>
               <ChevronDown size={12} className="opacity-60" />
             </button>
             {modelOpen && (
               <Dropdown onClose={() => { setModelOpen(false); setEffortMenuOpen(false); }}>
-                {!effortMenuOpen ? (
+                {modelLocked ? (
+                  <>
+                    <div className="px-3 py-2 border-b space-y-0.5" style={{ borderColor: "var(--border)" }}>
+                      <div className="text-[11px] font-medium flex items-center gap-1.5" style={{ color: "var(--text)" }}>
+                        <Lock size={11} style={{ color: "var(--accent)" }} />
+                        <span>{displayModel === AUTO_MODEL ? "Auto" : (MODELS.find((m) => m.id === displayModel)?.name ?? "Model")}</span>
+                      </div>
+                      <div className="text-[10px]" style={{ color: "var(--text-3)" }}>
+                        Model is locked in active chats. Start a new chat to switch models.
+                      </div>
+                    </div>
+                    <div className="px-3 pt-2 pb-1 text-[10px] font-medium uppercase tracking-wider" style={{ color: "var(--text-3)" }}>
+                      Reasoning effort
+                    </div>
+                    {[
+                      { id: "low", label: "Low", note: "Fastest responses" },
+                      { id: "medium", label: "Medium", note: "Recommended" },
+                      { id: "high", label: "High", note: "Extended thinking" },
+                    ].map((o) => (
+                      <button
+                        key={o.id}
+                        type="button"
+                        className="flex items-center justify-between w-full px-3 py-2 text-xs hover:bg-[var(--surface-2)]"
+                        style={{ color: "var(--text)" }}
+                        onClick={() => {
+                          setEffort(o.id);
+                          setModelOpen(false);
+                        }}
+                      >
+                        <span>
+                          <span className="font-medium">{o.label}</span>{" "}
+                          <span className="text-[11px]" style={{ color: "var(--text-3)" }}>· {o.note}</span>
+                        </span>
+                        {effort === o.id && <Check size={13} style={{ color: "var(--accent)" }} />}
+                      </button>
+                    ))}
+                  </>
+                ) : !effortMenuOpen ? (
                   <>
                     <button
                       type="button"

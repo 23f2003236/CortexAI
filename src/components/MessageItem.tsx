@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Markdown } from "./Markdown";
 import {
   ThumbsUp, ThumbsDown, Copy, Check, Pencil, RefreshCw, FileText,
@@ -13,6 +13,54 @@ import { modelLabel } from "@/lib/providers/registry";
 /** Retry backend speech after a cooldown instead of permanently disabling it on one blip. */
 let backendTtsFailedAt = 0;
 const TTS_COOLDOWN_MS = 60_000;
+
+function ttsCooldownReady(): boolean {
+  return Date.now() - backendTtsFailedAt > TTS_COOLDOWN_MS;
+}
+
+function markTtsCooldown(): void {
+  backendTtsFailedAt = Date.now();
+}
+
+function clearTtsCooldown(): void {
+  backendTtsFailedAt = 0;
+}
+
+type InlineArtifactDraft = {
+  type: "html" | "react" | "markdown" | "svg" | "code" | "mermaid";
+  title: string;
+  body: string;
+};
+
+function parseInlineArtifactTag(rawContent: string): {
+  artifactOpen: number;
+  artifactClosed: boolean;
+  draft: InlineArtifactDraft | null;
+} {
+  const openTagMatch = /<cortex[-_]artifact\b([^>]*)>/i.exec(rawContent);
+  if (!openTagMatch) return { artifactOpen: -1, artifactClosed: false, draft: null };
+  const artifactOpen = openTagMatch.index;
+  const openTagEnd = artifactOpen + openTagMatch[0].length;
+  const closeTagMatch = /<\/cortex[-_]artifact>/i.exec(rawContent.slice(openTagEnd));
+  const artifactClosed = Boolean(closeTagMatch);
+  const attrs = openTagMatch[1] ?? "";
+  const typeMatch = /type\s*=\s*["']([a-z]+)["']/i.exec(attrs);
+  const titleMatch = /title\s*=\s*["']([^"']*)["']/i.exec(attrs);
+  const rawType = (typeMatch?.[1]?.toLowerCase() ?? "markdown") as InlineArtifactDraft["type"];
+  const validType: InlineArtifactDraft["type"] = ["html", "react", "markdown", "svg", "code", "mermaid"].includes(rawType)
+    ? rawType
+    : "markdown";
+  const body = (closeTagMatch ? rawContent.slice(openTagEnd, openTagEnd + closeTagMatch.index) : rawContent.slice(openTagEnd)).trim();
+  return {
+    artifactOpen,
+    artifactClosed,
+    draft: {
+      type: validType,
+      title: (titleMatch?.[1] ?? "Untitled artifact").slice(0, 120),
+      body,
+    },
+  };
+}
 
 export interface UiSource {
   url: string;
@@ -58,6 +106,8 @@ export function MessageItem({
   onContinue,
   onBranch,
   onSwitchVersion,
+  conversationId,
+  onArtifactSaved,
   ephemeral = false,
 }: {
   message: UiMessage;
@@ -68,12 +118,15 @@ export function MessageItem({
   onContinue?: (id: string) => void;
   onBranch?: (id: string) => void;
   onSwitchVersion?: (id: string, version: number) => void;
+  conversationId?: string | null;
+  onArtifactSaved?: (messageId: string, artifact: UiArtifact) => void;
   /** Incognito messages are not persisted, so server-backed feedback is hidden. */
   ephemeral?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
+  const [savingInlineArt, setSavingInlineArt] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(message.feedback ?? null);
   const [speaking, setSpeaking] = useState(false);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
@@ -82,6 +135,22 @@ export function MessageItem({
   const speechId = useId();
   const { toast } = useToast();
   const isUser = message.role === "user";
+
+  const stopAudio = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+      } catch {
+        // ignore
+      }
+      audioRef.current = null;
+    }
+    if (ttsUrlRef.current) {
+      URL.revokeObjectURL(ttsUrlRef.current);
+      ttsUrlRef.current = null;
+    }
+  }, []);
 
   // Only one response can be read at a time. Starting playback elsewhere stops
   // this message's indicator, and unmounting tears the utterance down.
@@ -106,7 +175,7 @@ export function MessageItem({
         window.speechSynthesis.cancel();
       }
     };
-  }, [speechId]);
+  }, [speechId, stopAudio]);
 
   const singleArtifact: UiArtifact | null =
     message.artifact ??
@@ -121,38 +190,51 @@ export function MessageItem({
           ? [singleArtifact]
           : [];
 
-  // The provider streams the raw <cortex-artifact> wrapper before the server
-  // stores the final message. Hide only a genuinely unterminated tag while the
-  // message is still streaming; completed tags are removed, while a plain-text
-  // mention (or a truncated, never-closed tag) stays visible.
   const rawContent = message.content;
-  const artifactOpen = rawContent.search(/<cortex-artifact\b[^>]*>/i);
-  const artifactClosed = artifactOpen !== -1 && rawContent.indexOf("</cortex-artifact>", artifactOpen) !== -1;
+  const { artifactOpen, artifactClosed, draft: inlineArtMeta } = parseInlineArtifactTag(rawContent);
   const buildingArtifact = Boolean(streaming && artifactOpen !== -1 && !artifactClosed);
-  const visibleContent = buildingArtifact
-    ? rawContent.slice(0, artifactOpen).trim()
-    : rawContent.replace(/<cortex-artifact\b[^>]*>[\s\S]*?<\/cortex-artifact>/gi, "").trim();
+  const unsavedInlineArtifact = Boolean(!streaming && inlineArtMeta && inlineArtMeta.body.length >= 20 && artifactsList.length === 0);
+  const visibleContent =
+    artifactOpen !== -1 && !artifactClosed
+      ? rawContent.slice(0, artifactOpen).trim()
+      : rawContent.replace(/<cortex[-_]artifact\b[^>]*>[\s\S]*?<\/cortex[-_]artifact>/gi, "").trim();
+
+  async function saveInlineArtifact() {
+    if (!inlineArtMeta || savingInlineArt) return;
+    setSavingInlineArt(true);
+    try {
+      const res = await fetch("/api/artifacts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: inlineArtMeta.title,
+          type: inlineArtMeta.type,
+          content: inlineArtMeta.body,
+          conversationId: conversationId ?? undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.artifact?.id) throw new Error(data.error ?? "Could not save artifact");
+      const saved: UiArtifact = {
+        id: data.artifact.id,
+        title: data.artifact.title,
+        type: data.artifact.type,
+        version: data.artifact.currentVersion ?? 1,
+      };
+      onArtifactSaved?.(message.id, saved);
+      onOpenArtifact?.(saved.id);
+      toast(`Artifact saved: ${saved.title}`, "success");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not save artifact", "error");
+    } finally {
+      setSavingInlineArt(false);
+    }
+  }
 
   async function copy() {
     await navigator.clipboard?.writeText(visibleContent || message.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
-  }
-
-  function stopAudio() {
-    const audio = audioRef.current;
-    if (audio) {
-      try {
-        audio.pause();
-      } catch {
-        // ignore
-      }
-      audioRef.current = null;
-    }
-    if (ttsUrlRef.current) {
-      URL.revokeObjectURL(ttsUrlRef.current);
-      ttsUrlRef.current = null;
-    }
   }
 
   function speakWithBrowser(text: string) {
@@ -187,7 +269,7 @@ export function MessageItem({
     window.dispatchEvent(new CustomEvent("cortex:speech-start", { detail: speechId }));
     setSpeaking(true);
 
-    if (Date.now() - backendTtsFailedAt > TTS_COOLDOWN_MS) {
+    if (ttsCooldownReady()) {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 12_000);
@@ -210,18 +292,18 @@ export function MessageItem({
               window.dispatchEvent(new Event("cortex:speech-stop"));
             };
             audio.onerror = () => {
-              backendTtsFailedAt = Date.now();
+              markTtsCooldown();
               stopAudio();
               speakWithBrowser(text);
             };
             await audio.play();
-            backendTtsFailedAt = 0;
+            clearTtsCooldown();
             return;
           }
         }
-        backendTtsFailedAt = Date.now();
+        markTtsCooldown();
       } catch {
-        backendTtsFailedAt = Date.now();
+        markTtsCooldown();
       }
     }
     speakWithBrowser(text);
@@ -369,7 +451,7 @@ export function MessageItem({
             </details>
           )}
 
-          {visibleContent || artifactsList.length > 0 ? (
+          {visibleContent || artifactsList.length > 0 || unsavedInlineArtifact ? (
             <div className="ml-0 sm:ml-9 min-w-0">
               {visibleContent && <Markdown content={visibleContent} sources={message.sources} knowledge={knowledge} />}
               {codeRun && (
@@ -407,9 +489,51 @@ export function MessageItem({
                 </details>
               )}
               {buildingArtifact && (
-                <div className="mt-2 inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-[11px]" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
-                  <span className="inline-block w-3 h-3 rounded-full border-2 border-t-transparent animate-spin" style={{ borderColor: "var(--accent)", borderTopColor: "transparent" }} />
-                  Building artifact…
+                <div className="mt-3 rounded-2xl border p-3.5" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+                  <div className="flex items-center gap-2.5 text-xs font-medium" style={{ color: "var(--accent)" }}>
+                    <span className="inline-block w-3 h-3 rounded-full border-2 border-t-transparent animate-spin shrink-0" style={{ borderColor: "var(--accent)", borderTopColor: "transparent" }} />
+                    <span>Building {inlineArtMeta?.type ?? "artifact"}: {inlineArtMeta?.title ?? "Generating…"}</span>
+                    {inlineArtMeta && (
+                      <span className="ml-auto text-[11px] font-normal tabular-nums" style={{ color: "var(--text-3)" }}>
+                        {inlineArtMeta.body.length.toLocaleString()} chars
+                      </span>
+                    )}
+                  </div>
+                  {inlineArtMeta?.body && (
+                    <pre className="mt-2.5 max-h-40 overflow-hidden text-[11px] leading-relaxed whitespace-pre-wrap rounded-lg p-2.5" style={{ background: "var(--surface-2)", color: "var(--text-2)" }}>
+                      {inlineArtMeta.body.slice(-600)}
+                    </pre>
+                  )}
+                </div>
+              )}
+              {unsavedInlineArtifact && inlineArtMeta && (
+                <div className="mt-3 rounded-2xl border p-3.5 space-y-2.5" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
+                      <FileCode2 size={18} />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-medium truncate" style={{ color: "var(--text)" }}>{inlineArtMeta.title}</div>
+                      <div className="text-[11px] capitalize" style={{ color: "var(--text-3)" }}>
+                        {inlineArtMeta.type} · {(inlineArtMeta.body.length).toLocaleString()} chars (draft)
+                      </div>
+                    </div>
+                    {!ephemeral && (
+                      <button
+                        type="button"
+                        onClick={saveInlineArtifact}
+                        disabled={savingInlineArt}
+                        className="btn btn-primary text-xs shrink-0"
+                      >
+                        {savingInlineArt ? "Saving…" : <>Open Artifact <ArrowUpRight size={13} /></>}
+                      </button>
+                    )}
+                  </div>
+                  {inlineArtMeta.type === "markdown" && (
+                    <div className="border-t pt-2.5 max-h-72 overflow-y-auto" style={{ borderColor: "var(--border)" }}>
+                      <Markdown content={inlineArtMeta.body} />
+                    </div>
+                  )}
                 </div>
               )}
               {message.sources && message.sources.length > 0 && (
@@ -464,9 +588,21 @@ export function MessageItem({
               {displayError}
             </div>
           ) : buildingArtifact ? (
-            <div className="ml-0 sm:ml-9 flex items-center gap-2 text-sm" style={{ color: "var(--text-3)" }}>
-              <span className="inline-block w-2 h-4 animate-pulse rounded" style={{ background: "var(--accent)" }} />
-              Building artifact…
+            <div className="ml-0 sm:ml-9 rounded-2xl border p-3.5" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
+              <div className="flex items-center gap-2.5 text-xs font-medium" style={{ color: "var(--accent)" }}>
+                <span className="inline-block w-3 h-3 rounded-full border-2 border-t-transparent animate-spin shrink-0" style={{ borderColor: "var(--accent)", borderTopColor: "transparent" }} />
+                <span>Building {inlineArtMeta?.type ?? "artifact"}: {inlineArtMeta?.title ?? "Generating…"}</span>
+                {inlineArtMeta && (
+                  <span className="ml-auto text-[11px] font-normal tabular-nums" style={{ color: "var(--text-3)" }}>
+                    {inlineArtMeta.body.length.toLocaleString()} chars
+                  </span>
+                )}
+              </div>
+              {inlineArtMeta?.body && (
+                <pre className="mt-2.5 max-h-40 overflow-hidden text-[11px] leading-relaxed whitespace-pre-wrap rounded-lg p-2.5" style={{ background: "var(--surface-2)", color: "var(--text-2)" }}>
+                  {inlineArtMeta.body.slice(-600)}
+                </pre>
+              )}
             </div>
           ) : streaming ? (
             <div className="ml-0 sm:ml-9 text-sm" style={{ color: "var(--text-3)" }}>

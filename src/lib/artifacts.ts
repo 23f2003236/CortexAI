@@ -23,8 +23,8 @@ export function parseArtifactTags(
   content: string,
   opts?: { recoverUnclosed?: boolean },
 ): { content: string; artifacts: ParsedArtifact[] } {
-  const openRe = /<cortex-artifact\b([^>]*)>/i;
-  const closeTag = '</cortex-artifact>';
+  const openRe = /<cortex[-_]artifact\b([^>]*)>/i;
+  const closeRe = /<\/cortex[-_]artifact>/i;
   const artifacts: ParsedArtifact[] = [];
   let cleaned = '';
   let cursor = 0;
@@ -34,10 +34,11 @@ export function parseArtifactTags(
     if (!open) break;
     const openStart = cursor + open.index;
     const tagEnd = openStart + open[0].length;
-    const closeIdx = content.indexOf(closeTag, tagEnd);
+    const closeMatch = closeRe.exec(content.slice(tagEnd));
+    const closeIdx = closeMatch ? tagEnd + closeMatch.index : -1;
     const recover = Boolean(opts?.recoverUnclosed) && closeIdx === -1;
     // An unterminated tag stays visible during streaming or when tiny; only
-    // recover it when the run stopped/truncated after emitting real body content.
+    // recover it when generation ended/truncated after emitting real body content.
     if (closeIdx === -1 && (!recover || content.slice(tagEnd).trim().length < 40)) break;
 
     const attrsRaw = open[1] ?? '';
@@ -50,7 +51,7 @@ export function parseArtifactTags(
 
     cleaned += content.slice(cursor, openStart);
     artifacts.push({ type: validType, title, code });
-    cursor = closeIdx === -1 ? content.length : closeIdx + closeTag.length;
+    cursor = closeIdx === -1 ? content.length : closeIdx + (closeMatch?.[0].length ?? 18);
   }
 
   if (artifacts.length === 0) return { content, artifacts };
@@ -96,20 +97,21 @@ function inferCategory(parsed: ParsedArtifact): string {
 }
 
 export function artifactSystemPrompt(): string {
-  return `ARTIFACTS: When the user asks for a substantial, reusable or interactive deliverable (a web app, HTML page, interactive visual, dashboard, diagram, document/report worth saving, chart from data), you SHOULD create it as an artifact rather than printing a large code block. To do so, after a short intro sentence, emit exactly one block:
+  return `ARTIFACTS: When the user asks for a substantial, reusable, or downloadable file/deliverable (an HTML app, React component, Markdown/.md guide/document/report, SVG, diagram, or complete source file), ALWAYS place its full body inside an artifact block instead of printing raw markdown/code directly in chat:
 
 <cortex-artifact type="html|react|markdown|svg|code|mermaid" title="Short title">
-(full content here — complete, working, self-contained)
+(full complete content here)
 </cortex-artifact>
 
 Rules:
+- ALWAYS emit a brief 1-sentence intro before <cortex-artifact>, and ALWAYS close the block with </cortex-artifact>.
 - type=html: a COMPLETE standalone HTML document (include <!DOCTYPE html>, CSS and JS inside). No external network calls except fonts/libs via https CDN.
 - type=react: a single-file React component in JSX (no imports of local files; assume React + Tailwind-like inline styles are available; use plain JSX + inline styles or <style> tag).
-- type=markdown: a structured Markdown document.
+- type=markdown: a structured Markdown (.md) document (headings, math, code snippets, tables — keep it crisp, complete, and well-structured so it exports cleanly to PDF/DOCX).
 - type=svg: complete <svg> markup.
 - type=code: any other source code as plain text.
 - type=mermaid: mermaid diagram source (graph TB ... etc).
-- After the artifact, add 1-3 sentences on what it does and offer follow-up changes.
-- For small snippets (<15 lines) or quick answers, answer normally WITHOUT the tag.
-- When a user asks to modify an artifact that is open in the conversation, re-emit the full updated artifact inside the same tag.`;
+- After </cortex-artifact>, add 1-2 short sentences summarizing what was created and offering follow-ups.
+- For small snippets (<15 lines) or quick conversational Q&A, answer normally WITHOUT the tag.
+- When updating an existing artifact, re-emit the complete updated content inside the same tag.`;
 }

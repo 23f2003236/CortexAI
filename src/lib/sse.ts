@@ -12,7 +12,7 @@ export interface SSEWriter {
 export function sseStream(
   handler: (write: SSEWriter['send'], signal: AbortSignal) => Promise<void>,
   signal: AbortSignal,
-  heartbeatMs = 15000,
+  heartbeatMs = 4000,
 ): Response {
   const encoder = new TextEncoder();
   let closed = false;
