@@ -23,8 +23,12 @@ export const metadata: Metadata = {
     "One intelligent workspace for conversations, research, documents, code, and creative ideas.",
   applicationName: "CORTEX 5+",
   icons: {
-    icon: [{ url: "/cortex-logo-sm.png", type: "image/png" }],
-    apple: [{ url: "/cortex-logo-sm.png", type: "image/png" }],
+    icon: [
+      { url: "/cortex-logo-sm.png?v=2", type: "image/png" },
+      { url: "/favicon.ico?v=2", sizes: "any" },
+    ],
+    shortcut: [{ url: "/cortex-logo-sm.png?v=2", type: "image/png" }],
+    apple: [{ url: "/cortex-logo-sm.png?v=2", type: "image/png" }],
   },
 };
 
