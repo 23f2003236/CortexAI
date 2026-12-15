@@ -37,7 +37,7 @@ export const dynamic = "force-dynamic";
 const features = [
   {
     icon: Cpu,
-    title: "Smart Auto Routing & 6 Models",
+    title: "Smart Auto Routing & 5 Models",
     body: "Switch freely between Nemotron 3.5 Super, Ultra (1M context), Nano Omni, Lightning, and Mistral Large 4 (1T), or let Auto route each turn intelligently.",
     tags: ["Auto Router", "1M Context", "Reasoning"],
   },
@@ -110,7 +110,7 @@ const features = [
 ];
 
 const stats = [
-  { value: "6", label: "Frontier AI Models + Auto" },
+  { value: "5", label: "Frontier AI Models + Auto" },
   { value: "1M", label: "Max Context Window" },
   { value: "100", label: "Images Per Conversation" },
   { value: "4 Formats", label: "MD · PDF · DOCX · PPTX" },
@@ -553,9 +553,14 @@ export default async function LandingPage() {
               <div className="text-xs font-semibold mb-3" style={{ color: "var(--text)" }}>Architecture</div>
               <ul className="space-y-2 text-xs" style={{ color: "var(--text-3)" }}>
                 <li>Next.js 16 · App Router</li>
-                <li>Prisma · SQLite</li>
+                <li>Prisma · Postgres &amp; SQLite</li>
                 <li>NVIDIA NIM · Mistral AI</li>
                 <li>PDFKit · DOCX · PptxGenJS</li>
+                <li>
+                  <a href="https://github.com/23f2003236/CortexAI" target="_blank" rel="noopener noreferrer" className="hover:underline" style={{ color: "var(--accent)" }}>
+                    GitHub Repository →
+                  </a>
+                </li>
               </ul>
             </div>
           </div>

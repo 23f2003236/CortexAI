@@ -121,7 +121,7 @@ export const Markdown = memo(function Markdown({
   };
 
   return (
-    <div className="md">
+    <div className="md chat-response-prose">
       {blocks.map((b, i) =>
         b.type === "mermaid" ? (
           <Mermaid key={i} code={b.text.trim()} />

@@ -111,8 +111,8 @@ async function extractWithModel(
     },
   ];
 
-  // Bolt is the usual utility model; Lightning keeps memory working during a
-  // Bolt deployment outage. Both calls are bounded so chat is never blocked.
+  // Utility model handles background memory extraction cleanly with a bounded
+  // timeout so chat responses are never delayed.
   const signal = timeoutOrAbort(20_000, parentSignal);
   let raw = '';
   try {

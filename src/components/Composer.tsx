@@ -4,7 +4,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRe
 import Link from "next/link";
 import {
   ArrowUp, Square, Plus, Globe, Telescope, Mic, X, ChevronRight, ChevronLeft,
-  ChevronDown, RefreshCw, FileText, Loader2, Code2, Sparkles, AudioLines, Plug, Paperclip, Check, Lock,
+  ChevronDown, RefreshCw, FileText, Loader2, Code2, Sparkles, AudioLines, Plug, Paperclip, Check, Lock, Wand2,
 } from "lucide-react";
 import { MODELS, getModel, AUTO_MODEL } from "@/lib/providers/registry";
 import { useToast } from "./Toast";
@@ -214,6 +214,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [dragOver, setDragOver] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [enhancing, setEnhancing] = useState(false);
   const [connectors, setConnectors] = useState<ActiveConnector[]>([]);
   const [selectedConnectors, setSelectedConnectors] = useState<string[]>([]);
   const [slashIdx, setSlashIdx] = useState(0);
@@ -673,6 +674,30 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   // ---------- send ----------
+  async function enhancePrompt() {
+    const text = content.trim();
+    if (text.length < 5 || enhancing || busy) return;
+    setEnhancing(true);
+    try {
+      const res = await fetch("/api/prompt/enhance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: text }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Enhance failed");
+      if (data.enhanced) {
+        setContent(String(data.enhanced));
+        taRef.current?.focus({ preventScroll: true });
+        toast("Prompt enhanced", "success");
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not enhance prompt", "error");
+    } finally {
+      setEnhancing(false);
+    }
+  }
+
   async function handleSend() {
     const text = content.trim();
     if (!text || busy) return;
@@ -1235,6 +1260,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             )}
           </div>
 
+          {content.trim().length >= 5 && !busy && (
+            <ToolButton
+              label={enhancing ? "Enhancing prompt…" : "Enhance prompt with AI"}
+              onClick={enhancePrompt}
+              disabled={enhancing || busy}
+            >
+              {enhancing ? <Loader2 size={15} className="animate-spin" /> : <Wand2 size={15} />}
+            </ToolButton>
+          )}
           <ToolButton label={recording ? "Stop recording" : "Dictate (speech to text)"} active={recording} onClick={toggleRecording} disabled={busy || transcribing}>
             {transcribing ? <Loader2 size={16} className="animate-spin" /> : <Mic size={16} />}
           </ToolButton>

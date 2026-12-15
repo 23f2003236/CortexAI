@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import Script from "next/script";
-import { Inter, Source_Serif_4 } from "next/font/google";
+import { Inter, Source_Serif_4, Plus_Jakarta_Sans, Lora, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ToastProvider } from "@/components/Toast";
 import { Snowfall } from "@/components/Snowfall";
@@ -11,8 +11,26 @@ const inter = Inter({
   display: "swap",
 });
 
+const jakarta = Plus_Jakarta_Sans({
+  variable: "--font-jakarta",
+  subsets: ["latin"],
+  display: "swap",
+});
+
 const sourceSerif = Source_Serif_4({
   variable: "--font-serif",
+  subsets: ["latin"],
+  display: "swap",
+});
+
+const lora = Lora({
+  variable: "--font-lora",
+  subsets: ["latin"],
+  display: "swap",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  variable: "--font-mono",
   subsets: ["latin"],
   display: "swap",
 });
@@ -41,20 +59,25 @@ export const viewport: Viewport = {
   ],
 };
 
-// Applies the saved appearance before first paint (no flash). Default: 'midnight'.
+// Applies the saved appearance & fonts before first paint (no flash). Default: 'midnight'.
 const themeInit = `
 (function(){
   try {
     var pref = localStorage.getItem('cortex-appearance') || 'midnight';
     var osDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    var dark = pref === 'midnight' || pref === 'dark' || (pref === 'system' && osDark);
-    document.documentElement.classList.toggle('dark', dark);
-    document.documentElement.classList.toggle('midnight', pref === 'midnight');
+    var darkThemes = { midnight:1, obsidian:1, nord:1, emerald:1, ocean:1, crimson:1, cyber:1, dark:1 };
+    var dark = !!darkThemes[pref] || (pref === 'system' && osDark);
+    var el = document.documentElement;
+    el.classList.toggle('dark', dark);
+    el.classList.toggle('midnight', pref === 'midnight');
+    el.setAttribute('data-theme', pref);
+    el.setAttribute('data-ui-font', localStorage.getItem('cortex-ui-font') || 'sans');
+    el.setAttribute('data-chat-font', localStorage.getItem('cortex-chat-font') || 'sans');
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function(e){
       var p = localStorage.getItem('cortex-appearance') || 'midnight';
       if (p === 'system') {
-        document.documentElement.classList.toggle('dark', e.matches);
-        document.documentElement.classList.remove('midnight');
+        el.classList.toggle('dark', e.matches);
+        el.classList.remove('midnight');
       }
     });
   } catch (e) {}
@@ -63,7 +86,12 @@ const themeInit = `
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" data-scroll-behavior="smooth" className={`${inter.variable} ${sourceSerif.variable} h-full antialiased`} suppressHydrationWarning>
+    <html
+      lang="en"
+      data-scroll-behavior="smooth"
+      className={`${inter.variable} ${jakarta.variable} ${sourceSerif.variable} ${lora.variable} ${jetbrainsMono.variable} h-full antialiased`}
+      suppressHydrationWarning
+    >
       <body className="min-h-full flex flex-col">
         <Script id="cortex-theme-init" strategy="beforeInteractive">
           {themeInit}

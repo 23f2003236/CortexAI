@@ -93,6 +93,12 @@ function mapServerMessage(m: Record<string, unknown>): UiMessage {
     role: m.role as "user" | "assistant",
     content: String(m.content ?? ""),
     thinking: (m.thinking as string) ?? null,
+    thoughtSeconds: typeof (meta as { thoughtSeconds?: unknown } | null)?.thoughtSeconds === "number"
+      ? (meta as { thoughtSeconds: number }).thoughtSeconds
+      : undefined,
+    steps: Array.isArray((meta as { steps?: unknown } | null)?.steps)
+      ? ((meta as { steps: Array<{ kind: string; label: string; detail?: string }> }).steps)
+      : undefined,
     model: (m.model as string) ?? null,
     effort: (m.effort as string) ?? null,
     stopped: Boolean(m.stopped),
@@ -371,7 +377,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
         flushTimerRef.current = setTimeout(() => {
           flushTimerRef.current = null;
           flushStreamBuffers();
-        }, 45);
+        }, 24);
       }
     },
     [flushStreamBuffers],
@@ -380,6 +386,39 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
   useEffect(() => () => {
     if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
   }, []);
+
+  // Instant 0ms reset when clicking "New chat" while already on /chat
+  useEffect(() => {
+    if (incognito) return;
+    const onNewChat = () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      deltaBufRef.current = null;
+      streamingIdRef.current = null;
+      loadedRef.current = null;
+      lastArtifactRef.current = null;
+      setBusy(false);
+      setStatus(null);
+      setConvId(null);
+      setTitle("New conversation");
+      setMessages([]);
+      setArtifact(null);
+      setConversationArtifacts([]);
+      setNextCursor(null);
+      setExistingImageCount(0);
+      setPeakTokens(0);
+      setModel(null);
+      setEffort(null);
+      composerRef.current?.clear();
+      composerRef.current?.focus();
+    };
+    window.addEventListener("cortex:new-chat", onNewChat);
+    return () => window.removeEventListener("cortex:new-chat", onNewChat);
+  }, [incognito]);
 
   // ---------- SSE reader ----------
   const streamChat = useCallback(
@@ -427,7 +466,22 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
           setStatus(null);
           queueStreamChunk(assistantId, "delta", String(ev.text ?? ""));
         } else if (type === "thinking") {
+          setStatus(null);
           queueStreamChunk(assistantId, "thinking", String(ev.text ?? ""));
+        } else if (type === "thought_done") {
+          const sec = typeof ev.seconds === "number" ? ev.seconds : undefined;
+          if (sec) upsertMessage(assistantId, { thoughtSeconds: sec });
+        } else if (type === "step") {
+          const st = ev.step as { kind: string; label: string; detail?: string } | undefined;
+          if (st) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, steps: [...(m.steps ?? []), st] }
+                  : m,
+              ),
+            );
+          }
         } else if (type === "sources") {
           upsertMessage(assistantId, { sources: ev.sources as UiSource[] });
         } else if (type === "codeRun") {
@@ -507,7 +561,11 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             );
           }
           if (ev.stopped !== undefined) upsertMessage(assistantId, { stopped: Boolean(ev.stopped) });
-          upsertMessage(assistantId, { truncated: Boolean(ev.truncated) });
+          upsertMessage(assistantId, {
+            truncated: Boolean(ev.truncated),
+            ...(typeof ev.thoughtSeconds === "number" ? { thoughtSeconds: ev.thoughtSeconds } : {}),
+            ...(Array.isArray(ev.steps) ? { steps: ev.steps as Array<{ kind: string; label: string; detail?: string }> } : {}),
+          });
           if (Array.isArray(ev.knowledge) && ev.knowledge.length > 0) {
             setMessages((prev) =>
               prev.map((m) =>
@@ -1470,6 +1528,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
                       key={m.id}
                       message={m}
                       streaming={busy && m.id === streamingIdRef.current}
+                      isLastAssistant={i === messages.length - 1 && m.role === "assistant"}
                       onEdit={handleEdit}
                       onRegenerate={i === messages.length - 1 && m.role === "assistant" && !busy ? handleRegenerate : undefined}
                       onOpenArtifact={openArtifactById}
@@ -1485,6 +1544,18 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
                             : [{ ...saved, currentVersion: saved.version, updatedAt: new Date().toISOString() }, ...prev],
                         );
                       }}
+                      onFollowUp={!busy ? (q) => {
+                        const s = composerRef.current?.getSettings();
+                        void handleSend({
+                          content: q,
+                          attachmentIds: [],
+                          webSearch: false,
+                          research: false,
+                          codeInterpreter: false,
+                          effort: s?.effort ?? effort ?? undefined,
+                          model: s?.model ?? model ?? undefined,
+                        });
+                      } : undefined}
                       ephemeral={incognito}
                     />
                   ))}

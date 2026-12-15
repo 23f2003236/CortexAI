@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   X, Eye, Code2, Maximize2, Minimize2, RefreshCw, Download, Share2,
-  History, Save, Link2, Trash2, Pencil, ArrowLeft, Wand2, ChevronDown,
+  History, Save, Link2, Trash2, Pencil, ArrowLeft, Wand2, ChevronDown, Copy, Check, GripVertical,
 } from "lucide-react";
 import { useToast } from "./Toast";
 import { Markdown } from "./Markdown";
@@ -54,8 +54,57 @@ export function ArtifactPanel({
   const [patchInstruction, setPatchInstruction] = useState("");
   const [patching, setPatching] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [panelWidthPx, setPanelWidthPx] = useState<number | null>(() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const saved = Number(localStorage.getItem("cortex-artifact-width"));
+      return Number.isFinite(saved) && saved >= 340 && saved <= 1200 ? saved : null;
+    } catch {
+      return null;
+    }
+  });
+  const [resizing, setResizing] = useState(false);
   const { toast } = useToast();
   const iframeRef = useRef<HTMLIFrameElement>(null);
+
+  useEffect(() => {
+    if (!resizing) return;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.round(window.innerWidth - e.clientX);
+      const minW = 340;
+      const maxW = Math.max(460, Math.round(window.innerWidth * 0.74));
+      const clamped = Math.min(maxW, Math.max(minW, next));
+      setPanelWidthPx(clamped);
+    };
+    const onUp = () => {
+      setResizing(false);
+      setPanelWidthPx((cur) => {
+        if (cur) {
+          try {
+            localStorage.setItem("cortex-artifact-width", String(cur));
+          } catch {
+            // ignore
+          }
+        }
+        return cur;
+      });
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [resizing]);
+
+  function copyContent() {
+    navigator.clipboard?.writeText(content).then(() => {
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1600);
+      toast("Artifact content copied", "success");
+    });
+  }
 
   // Switching artifacts must not leak the previous artifact's content, share
   // link or editing state into the new one. Adjusting state during render is
@@ -215,19 +264,46 @@ export function ArtifactPanel({
   }
 
   const page = variant === "page";
+  const desktopWidthStyle =
+    !page && !fullscreen
+      ? ({
+          "--artifact-w": panelWidthPx ? `${panelWidthPx}px` : "clamp(360px, 46vw, 760px)",
+        } as React.CSSProperties)
+      : undefined;
 
   return (
     <div
-      className={`flex flex-col min-h-0 shrink-0 ${
+      className={`relative flex flex-col min-h-0 shrink-0 ${
         page
           ? "w-full h-full border-l"
           : fullscreen
             ? "fixed inset-0 z-[95] w-full h-dvh"
-            : "fixed inset-0 z-[85] w-full border-l lg:static lg:z-auto lg:h-full lg:w-[clamp(340px,42%,720px)]"
+            : "fixed inset-0 z-[85] w-full border-l lg:static lg:z-auto lg:h-full lg:w-[var(--artifact-w)] lg:max-w-[74vw]"
       }`}
-      style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+      style={{ background: "var(--surface)", borderColor: "var(--border)", ...desktopWidthStyle }}
       aria-label="Artifact workspace"
     >
+      {resizing && <div className="fixed inset-0 z-[100] cursor-col-resize select-none" />}
+      {!page && !fullscreen && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize artifact panel"
+          title="Drag to resize artifact width"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setResizing(true);
+          }}
+          className="hidden lg:flex items-center justify-center absolute -left-1.5 inset-y-0 w-3 cursor-col-resize z-30 group"
+        >
+          <span
+            className="w-1 h-10 rounded-full opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center"
+            style={{ background: "var(--accent)" }}
+          >
+            <GripVertical size={10} className="text-white" />
+          </span>
+        </div>
+      )}
       {/* header */}
       <div className="flex flex-wrap items-center gap-1.5 px-2.5 sm:px-3 py-2 min-h-12 border-b shrink-0" style={{ borderColor: "var(--border)" }}>
         {editing ? (
@@ -264,6 +340,10 @@ export function ArtifactPanel({
             <Code2 size={13} /> <span className="hidden sm:inline">Code</span>
           </button>
         </div>
+        <button onClick={copyContent} className="btn-ghost px-2 py-1.5 rounded text-xs inline-flex items-center gap-1 shrink-0" title="Copy content" aria-label="Copy artifact content">
+          {copiedCode ? <Check size={13} style={{ color: "var(--ok)" }} /> : <Copy size={13} />}
+          <span className="hidden sm:inline">{copiedCode ? "Copied" : "Copy"}</span>
+        </button>
         <button onClick={() => setFullscreen((v) => !v)} className="btn-ghost p-1.5 rounded shrink-0" title={fullscreen ? "Exit full screen" : "Full screen"} aria-label="Toggle full screen">
           {fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
         </button>
@@ -276,7 +356,7 @@ export function ArtifactPanel({
       <div className="flex-1 min-h-0 overflow-auto" style={{ background: tab === "preview" && artifact.type !== "markdown" ? "var(--surface-2)" : "var(--surface)" }}>
         {tab === "preview" ? (
           artifact.type === "markdown" ? (
-            <div className="p-5">
+            <div className="max-w-[700px] mx-auto px-5 sm:px-9 py-6 sm:py-8">
               <Markdown content={content} />
             </div>
           ) : artifact.type === "code" || artifact.type === "mermaid" ? (

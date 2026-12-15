@@ -30,10 +30,13 @@ export interface ResearchSource {
 export interface ResearchHandlers {
   onStep: (step: ResearchStep) => void;
   onDelta?: (text: string) => void;
+  onThinking?: (text: string) => void;
 }
 
 export interface ResearchOutcome {
   report: string;
+  thinking?: string;
+  thoughtSeconds?: number;
   stopped: boolean;
   sources: ResearchSource[];
   steps: ResearchStep[];
@@ -129,7 +132,7 @@ export async function runResearch(
         role: 'system',
         content:
           (systemPrompt ? `${systemPrompt.slice(0, 6000)}\n\n---\n\n` : '') +
-          'You are a research planner. Break the user question into 3-4 focused web-search sub-queries that together cover the question, including any factual, statistical and comparative angles. Vary the phrasing.',
+          'You are a research planner. Turn the user question into 3 focused English web-search queries (JSON array of strings only) covering foundations, mechanisms, and practical applications. Always expand ambiguous acronyms into full technical phrases (e.g. "ML" -> "machine learning algorithms", "DL" -> "deep learning neural networks"), and omit fluff like "like a pro" or "complete detailed".',
       },
       {
         role: 'user',
@@ -196,13 +199,13 @@ export async function runResearch(
       stopped = true;
     } else {
       step({ at: now(), kind: 'synthesize', label: 'Writing the report', detail: `${searchesRun} searches, ${pagesRead} pages read, ${sources.length} sources` });
-      const evidence = buildEvidence() || 'No external web pages could be retrieved for these queries; synthesize clearly from verified domain knowledge and explicitly note live-web retrieval limitations in ## Limitations.';
+      const evidence = buildEvidence() || 'No external web pages could be retrieved; synthesize cleanly from domain expertise and state retrieval limitations clearly in ## Limitations.';
       const sys =
-        'You are a rigorous research analyst. Write the final report in Markdown using ONLY the numbered evidence provided. ' +
-        'Cite with inline markers like [1], [2] matching the evidence numbers — never invent sources or numbers. ' +
-        'Use this structure: ## Executive summary\n## Methodology\n## Main findings\n## Detailed analysis\n## Limitations\n## Sources\n. ' +
-        'In "Limitations" state honestly what could not be verified or what relied on snippet-only evidence. ' +
-        'In "Sources" list every cited source as `[n] Title — host — url`. Do not pad; be specific and quantitative where evidence allows.';
+        'You are a world-class principal research analyst. Write a deep, authoritative Markdown report answering the user question directly and thoroughly. ' +
+        'Ground claims with inline citations [1], [2] matching the numbered web evidence whenever those sources are relevant; ignore any off-topic or disambiguation noise that does not match the question, and complement sparse web snippets with rigorous verified domain mastery (formulas, algorithms, worked examples, architectures, trade-offs) instead of refusing to answer. ' +
+        'Use this clear structure: ## Executive summary\n## Methodology\n## Core concepts & architecture\n## Detailed analysis\n## Practical implementation\n## Limitations\n## Sources\n. ' +
+        'In "Limitations" state honestly what relied on retrieved pages vs established domain knowledge. ' +
+        'In "Sources" list only the relevant cited sources as `[n] Title — host — url`.';
       const messages: ChatMessage[] = [
         { role: 'system', content: systemPrompt ? `${systemPrompt.slice(0, 6000)}\n\n---\n\n${sys}` : sys },
         ...(extraContext
@@ -210,15 +213,27 @@ export async function runResearch(
           : []),
         { role: 'user', content: `Research question: ${query}\n\nEvidence collected (${sources.length} sources):\n\n${evidence}` },
       ];
+      let thinkStart = 0;
+      let firstDeltaAt = 0;
       const res = await chatStream({
         messages,
         model: model || undefined,
         effort: effort ?? 'high',
         signal,
-        onDelta: (t) => handlers.onDelta?.(t),
+        onDelta: (t) => {
+          if (!firstDeltaAt && thinkStart) firstDeltaAt = Date.now();
+          handlers.onDelta?.(t);
+        },
+        onThinking: (t) => {
+          if (!thinkStart) thinkStart = Date.now();
+          handlers.onThinking?.(t);
+        },
       });
+      const thoughtSeconds = thinkStart ? Math.max(1, Math.round(((firstDeltaAt || Date.now()) - thinkStart) / 1000)) : undefined;
       return {
         report: res.content,
+        thinking: res.thinking,
+        thoughtSeconds,
         stopped: res.stopped || signal.aborted,
         sources,
         steps,

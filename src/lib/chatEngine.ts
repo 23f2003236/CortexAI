@@ -1,5 +1,5 @@
 import { chatStream, visionStream, chatComplete, extractJson, type ChatMessage, type VisionContentItem } from './providers/nvidia';
-import { DEFAULT_MODEL, UTILITY_MODEL, AUTO_MODEL, routeModel } from './providers/registry';
+import { UTILITY_MODEL, AUTO_MODEL, routeModel, getModel } from './providers/registry';
 import { webSearch, readPage } from './providers/search';
 import { detectUrls, recordUsage } from './titles';
 import { runResearch } from './research';
@@ -15,8 +15,16 @@ import { runConnectorsForTurn } from './connectors';
  * deltas arrive exactly when the provider streams them.
  */
 
+export interface TurnStep {
+  kind: 'thought' | 'plan' | 'search' | 'read' | 'synthesize' | 'memory' | 'knowledge' | 'code' | 'connector' | 'artifact';
+  label: string;
+  detail?: string;
+}
+
 export type EngineEvent =
   | { type: 'status'; stage: 'searching' | 'reading' | 'researching' | 'vision' | 'thinking'; label: string; detail?: string }
+  | { type: 'step'; step: TurnStep }
+  | { type: 'thought_done'; seconds: number }
   | { type: 'delta'; text: string }
   | { type: 'thinking'; text: string }
   | { type: 'sources'; sources: Array<{ url: string; title: string; hostName: string; date?: string; snippet?: string }> }
@@ -26,6 +34,10 @@ export type EngineEvent =
 export interface EngineResult {
   content: string;
   thinking: string;
+  /** Elapsed thinking time in seconds when the model reasoned. */
+  thoughtSeconds?: number;
+  /** Structured Claude/GPT-style execution trace for this turn. */
+  steps?: TurnStep[];
   /** User-facing failure reason when the provider/request fails. */
   error?: string;
   model: string;
@@ -101,15 +113,21 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
           codeInterpreter: input.codeInterpreter === true,
           historyChars: input.history.reduce((sum, m) => sum + m.content.length, 0),
         })
-      : input.model ?? DEFAULT_MODEL;
+      : getModel(input.model).id;
   const result: EngineResult = {
     content: '',
     thinking: '',
+    steps: [],
     model: chosenModel,
     stopped: false,
     truncated: false,
     finishReason: null,
     sources: [],
+  };
+
+  const addStep = (step: TurnStep) => {
+    result.steps!.push(step);
+    emit({ type: 'step', step });
   };
 
   // Utility calls (query planning, research planning, batched vision) are
@@ -150,9 +168,23 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
               .join('\n')}`
           : '';
       const researchContext = [docContext && `Attached documents:\n${docContext}`, historyBlock].filter(Boolean).join('\n\n');
+      const seenStepKeys = new Set<string>();
       const outcome = await runResearch(input.userContent, signal, {
-        onStep: (step) => emit({ type: 'status', stage: 'researching', label: step.label, detail: step.detail }),
+        onStep: (step) => {
+          emit({ type: 'status', stage: 'researching', label: step.label, detail: step.detail });
+          if (step.kind === 'error') return;
+          const kind: TurnStep['kind'] = step.kind === 'followup' ? 'search' : step.kind;
+          const key = `${kind}:${step.label}`;
+          if (!seenStepKeys.has(key)) {
+            seenStepKeys.add(key);
+            addStep({ kind, label: step.label, detail: step.detail });
+          }
+        },
         onDelta: (t) => emit({ type: 'delta', text: t }),
+        onThinking: (t) => {
+          result.thinking += t;
+          emit({ type: 'thinking', text: t });
+        },
       }, {
         model: chosenModel,
         effort: input.effort,
@@ -161,12 +193,19 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
         onUsage: trackUtilityUsage,
       });
       result.content = outcome.report;
+      result.thoughtSeconds = outcome.thoughtSeconds;
       result.sources = outcome.sources;
       result.stopped = outcome.stopped;
       result.model = outcome.model ?? chosenModel;
       result.tokensIn = outcome.tokensIn;
       result.tokensOut = outcome.tokensOut;
       result.research = { searchesRun: outcome.searchesRun, pagesRead: outcome.pagesRead, steps: outcome.steps, stopped: outcome.stopped, sources: outcome.sources };
+      if (outcome.thoughtSeconds) {
+        emit({ type: 'thought_done', seconds: outcome.thoughtSeconds });
+      }
+      if (outcome.sources.length > 0) {
+        addStep({ kind: 'search', label: `Researched ${outcome.sources.length} web sources`, detail: `${outcome.pagesRead} pages read` });
+      }
       if (outcome.error) result.thinking = `Research error: ${outcome.error}`;
       if (outcome.sources.length > 0) {
         emit({ type: 'sources', sources: outcome.sources.map((s) => ({ url: s.url, title: s.title, hostName: s.hostName, date: s.date, snippet: s.snippet })) });
@@ -236,6 +275,7 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
             }
           }
           result.sources = allSources.slice(0, 10);
+          addStep({ kind: 'search', label: `Searched the web · ${result.sources.length} sources`, detail: readCount > 0 ? `Read ${readCount} page(s)` : undefined });
           if (result.sources.length > 0) emit({ type: 'sources', sources: result.sources });
           searchEvidence = `## Web search evidence (numbered)\nUse these sources; cite them inline as [n]. Answer from this evidence when it is relevant; say when information is missing.\n\n${evidenceBlocks.join('\n\n=====\n\n')}`;
         } else {
@@ -257,6 +297,7 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
           }
         }
         if (urlBlocks.length > 0) {
+          addStep({ kind: 'read', label: `Read ${urlBlocks.length} linked page(s)` });
           searchEvidence = `${searchEvidence ? searchEvidence + '\n\n' : ''}## User-linked pages\n${urlBlocks.join('\n\n=====\n\n')}`;
         }
       }
@@ -354,6 +395,8 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
             : `data:${img.mimeType};base64,${(await (await import('./storage')).readStoredFile(img.storagePath)).toString('base64')}`;
           items.push({ type: 'image_url', image_url: { url } });
         }
+        let visionThinkStart = 0;
+        let visionDeltaAt = 0;
         const res = await visionStream({
           items,
           system: systemPrompt,
@@ -361,14 +404,26 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
           effort: input.effort,
           signal,
           onDelta: (t) => {
+            if (visionThinkStart && !visionDeltaAt) {
+              visionDeltaAt = Date.now();
+              const sec = Math.max(1, Math.round((visionDeltaAt - visionThinkStart) / 1000));
+              result.thoughtSeconds = sec;
+              emit({ type: 'thought_done', seconds: sec });
+            }
             result.content += t;
             emit({ type: 'delta', text: t });
           },
           onThinking: (t) => {
+            if (!visionThinkStart) visionThinkStart = Date.now();
             result.thinking += t;
             emit({ type: 'thinking', text: t });
           },
         });
+        if (visionThinkStart && !visionDeltaAt) {
+          const sec = Math.max(1, Math.round((Date.now() - visionThinkStart) / 1000));
+          result.thoughtSeconds = sec;
+          emit({ type: 'thought_done', seconds: sec });
+        }
         result.model = res.model;
         result.stopped = res.stopped;
         result.truncated = res.truncated;
@@ -414,20 +469,34 @@ export async function runEngine(input: EngineInput, emit: (e: EngineEvent) => vo
     }
 
     emit({ type: 'status', stage: 'thinking', label: continuation ? 'Continuing response' : 'Preparing response' });
+    let thinkStart = 0;
+    let firstDeltaAt = 0;
     const res = await chatStream({
       messages,
       model: chosenModel,
       effort: input.effort,
       signal,
       onDelta: (t) => {
+        if (thinkStart && !firstDeltaAt) {
+          firstDeltaAt = Date.now();
+          const sec = Math.max(1, Math.round((firstDeltaAt - thinkStart) / 1000));
+          result.thoughtSeconds = sec;
+          emit({ type: 'thought_done', seconds: sec });
+        }
         result.content += t;
         emit({ type: 'delta', text: t });
       },
       onThinking: (t) => {
+        if (!thinkStart) thinkStart = Date.now();
         result.thinking += t;
         emit({ type: 'thinking', text: t });
       },
     });
+    if (thinkStart && !firstDeltaAt) {
+      const sec = Math.max(1, Math.round((Date.now() - thinkStart) / 1000));
+      result.thoughtSeconds = sec;
+      emit({ type: 'thought_done', seconds: sec });
+    }
     result.model = res.model;
     result.stopped = res.stopped;
     result.truncated = res.truncated;

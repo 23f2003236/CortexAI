@@ -157,7 +157,12 @@ export function Sidebar() {
       return (
         <Link
           href={href}
-          onClick={() => {
+          prefetch
+          onClick={(e) => {
+            if (href === "/chat" && pathname === "/chat") {
+              e.preventDefault();
+              window.dispatchEvent(new Event("cortex:new-chat"));
+            }
             onClick?.();
             setMobileNavOpen(false);
           }}

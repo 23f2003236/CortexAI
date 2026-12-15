@@ -406,6 +406,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         }).catch(() => {});
       }
 
+      const turnSteps = [
+        ...(engineResult.steps ?? []),
+        ...createdArtifacts.map((a) => ({ kind: 'artifact' as const, label: `Created artifact: ${a.title}`, detail: a.type })),
+      ];
+
       await prisma.conversationMessage.update({
         where: { id: assistantMessage.id },
         data: {
@@ -419,6 +424,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             ...priorMeta,
             vision: engineResult.vision ?? priorMeta.vision,
             research: engineResult.research ?? priorMeta.research,
+            ...(engineResult.thoughtSeconds ? { thoughtSeconds: engineResult.thoughtSeconds } : {}),
+            ...(turnSteps.length > 0 ? { steps: turnSteps } : {}),
             tokensIn: priorTokensIn + (engineResult.tokensIn ?? 0) || undefined,
             tokensOut: priorTokensOut + (engineResult.tokensOut ?? 0) || undefined,
             truncated: engineResult.truncated,
@@ -509,6 +516,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         vision: engineResult.vision,
         codeRun: engineResult.codeRun,
         knowledge: knowledgeSources,
+        thoughtSeconds: engineResult.thoughtSeconds,
+        steps: turnSteps.length > 0 ? turnSteps : undefined,
         model: engineResult.model,
         continued: isContinue,
       });

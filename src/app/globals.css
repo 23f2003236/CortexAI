@@ -90,6 +90,155 @@
   background: var(--bg);
 }
 
+/* Pure OLED Pitch Obsidian */
+html[data-theme="obsidian"].dark {
+  --bg: #000000;
+  --surface: #0a0a0d;
+  --surface-2: #121217;
+  --surface-3: #1b1b22;
+  --text: #f5f5fa;
+  --text-2: #a3a3b2;
+  --text-3: #6b6b7a;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --accent: #9b8cff;
+  --accent-strong: #b0a3ff;
+  --accent-soft: rgba(155, 140, 255, 0.15);
+  --code-bg: #050507;
+}
+
+/* Arctic Nord Frost */
+html[data-theme="nord"].dark {
+  --bg: #0e141d;
+  --surface: #141c27;
+  --surface-2: #1a2433;
+  --surface-3: #223044;
+  --text: #eceff4;
+  --text-2: #b4c0d0;
+  --text-3: #78889d;
+  --border: rgba(136, 192, 208, 0.12);
+  --border-strong: rgba(136, 192, 208, 0.24);
+  --accent: #5ec8e5;
+  --accent-strong: #88d9ef;
+  --accent-soft: rgba(94, 200, 229, 0.14);
+  --accent-2: #a3be8c;
+  --code-bg: #0b1018;
+}
+
+/* Deep Forest Emerald */
+html[data-theme="emerald"].dark {
+  --bg: #07120e;
+  --surface: #0d1c16;
+  --surface-2: #13271f;
+  --surface-3: #19342a;
+  --text: #eaf4ef;
+  --text-2: #9dc2b1;
+  --text-3: #648c7a;
+  --border: rgba(74, 222, 128, 0.11);
+  --border-strong: rgba(74, 222, 128, 0.22);
+  --accent: #34d399;
+  --accent-strong: #5eead4;
+  --accent-soft: rgba(52, 211, 153, 0.14);
+  --accent-2: #fbbf24;
+  --code-bg: #050d0a;
+}
+
+/* Abyssal Deep Ocean */
+html[data-theme="ocean"].dark {
+  --bg: #06101b;
+  --surface: #0b1929;
+  --surface-2: #102338;
+  --surface-3: #162f4a;
+  --text: #ebf3fc;
+  --text-2: #9db8d6;
+  --text-3: #6482a3;
+  --border: rgba(56, 189, 248, 0.12);
+  --border-strong: rgba(56, 189, 248, 0.24);
+  --accent: #38bdf8;
+  --accent-strong: #7dd3fc;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-2: #a78bfa;
+  --code-bg: #040b14;
+}
+
+/* Velvet Dusk Crimson */
+html[data-theme="crimson"].dark {
+  --bg: #130a0f;
+  --surface: #1d1017;
+  --surface-2: #27151f;
+  --surface-3: #331c29;
+  --text: #faf0f4;
+  --text-2: #cfb0be;
+  --text-3: #8e6c7b;
+  --border: rgba(251, 113, 133, 0.12);
+  --border-strong: rgba(251, 113, 133, 0.24);
+  --accent: #fb7185;
+  --accent-strong: #fda4af;
+  --accent-soft: rgba(251, 113, 133, 0.15);
+  --accent-2: #f59e0b;
+  --code-bg: #0e070b;
+}
+
+/* Synthwave Cyber Neon */
+html[data-theme="cyber"].dark {
+  --bg: #0a0715;
+  --surface: #120d24;
+  --surface-2: #1a1333;
+  --surface-3: #241b45;
+  --text: #f3efff;
+  --text-2: #b9add9;
+  --text-3: #7d6fa6;
+  --border: rgba(192, 132, 252, 0.14);
+  --border-strong: rgba(192, 132, 252, 0.28);
+  --accent: #c084fc;
+  --accent-strong: #e879f9;
+  --accent-soft: rgba(192, 132, 252, 0.16);
+  --accent-2: #22d3ee;
+  --code-bg: #070510;
+}
+
+/* Warm Vintage Sepia Paper (Light) */
+html[data-theme="sepia"] {
+  color-scheme: light;
+  --bg: #efe6d5;
+  --surface: #f8f1e4;
+  --surface-2: #e6dac4;
+  --surface-3: #dcd0b8;
+  --text: #35291e;
+  --text-2: #685544;
+  --text-3: #96816e;
+  --border: #ddd0ba;
+  --border-strong: #c8b89f;
+  --accent: #9a5428;
+  --accent-strong: #7e401a;
+  --accent-soft: rgba(154, 84, 40, 0.12);
+  --code-bg: #e9decb;
+}
+
+/* User-selected Interface & Response fonts (Claude-style customization) */
+html[data-ui-font="jakarta"] body {
+  font-family: var(--font-jakarta), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+html[data-ui-font="serif"] body {
+  font-family: var(--font-serif), "Iowan Old Style", Georgia, serif;
+}
+
+html[data-chat-font="serif"] .chat-response-prose {
+  font-family: var(--font-serif), "Iowan Old Style", Georgia, serif;
+  font-size: 1rem;
+  line-height: 1.76;
+}
+html[data-chat-font="lora"] .chat-response-prose {
+  font-family: var(--font-lora), Georgia, serif;
+  font-size: 0.99rem;
+  line-height: 1.76;
+}
+html[data-chat-font="mono"] .chat-response-prose {
+  font-family: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.88rem;
+  line-height: 1.66;
+}
+
 html, body {
   height: 100%;
 }

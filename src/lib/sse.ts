@@ -20,6 +20,12 @@ export function sseStream(
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      // Flush an immediate comment frame so CDN/edge proxies commit to unbuffered SSE right away.
+      try {
+        controller.enqueue(encoder.encode(`: connected\n\n`));
+      } catch {
+        closed = true;
+      }
       const send: SSEWriter['send'] = (event) => {
         if (closed) return;
         try {

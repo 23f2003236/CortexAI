@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Markdown } from "./Markdown";
 import {
   ThumbsUp, ThumbsDown, Copy, Check, Pencil, RefreshCw, FileText,
   Image as ImageIcon, Volume2, VolumeX, ArrowUpRight, ArrowRight, FileCode2,
-  Terminal, CheckCircle2, XCircle, GitBranch,
+  Terminal, CheckCircle2, XCircle, GitBranch, ChevronRight, ChevronDown,
+  Sparkles, Globe, BookOpen, Brain,
 } from "lucide-react";
 import { useToast } from "./Toast";
 import { modelLabel } from "@/lib/providers/registry";
@@ -77,11 +78,19 @@ export interface UiArtifact {
   version: number;
 }
 
+export interface UiTurnStep {
+  kind: string;
+  label: string;
+  detail?: string;
+}
+
 export interface UiMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   thinking?: string | null;
+  thoughtSeconds?: number;
+  steps?: UiTurnStep[];
   model?: string | null;
   effort?: string | null;
   stopped?: boolean;
@@ -97,6 +106,119 @@ export interface UiMessage {
   artifacts?: UiArtifact[];
 }
 
+function artifactFilename(title: string, type: string): string {
+  const extMap: Record<string, string> = {
+    markdown: "md",
+    html: "html",
+    react: "jsx",
+    svg: "svg",
+    mermaid: "mmd",
+    code: "txt",
+  };
+  const ext = extMap[type] ?? "txt";
+  const clean = title.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 46) || "Document";
+  return clean.toLowerCase().endsWith(`.${ext}`) ? clean : `${clean}.${ext}`;
+}
+
+function buildFollowUps(content: string, hasArtifact: boolean): string[] {
+  const out: string[] = [];
+  if (hasArtifact) {
+    out.push("Add worked examples & edge cases to this artifact");
+  } else if (/```/.test(content)) {
+    out.push("Walk through the code line-by-line & optimize");
+    out.push("Turn this into a standalone artifact");
+  } else {
+    out.push("Give a concrete worked example");
+    out.push("Summarize key takeaways in a structured table");
+  }
+  if (!hasArtifact) out.push("Create a downloadable .md guide on this");
+  else out.push("Explain the core trade-offs briefly");
+  return out.slice(0, 3);
+}
+
+function ThinkingTrace({
+  thinking,
+  isActivelyThinking,
+  storedSeconds,
+}: {
+  thinking: string;
+  isActivelyThinking: boolean;
+  storedSeconds?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+
+  useEffect(() => {
+    if (!isActivelyThinking) return;
+    const t = setInterval(() => setElapsed((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [isActivelyThinking]);
+
+  const fallbackSec = Math.max(1, Math.round(thinking.length / 260));
+  const displaySec = storedSeconds ?? (elapsed > 0 ? elapsed : fallbackSec);
+
+  return (
+    <div className="mb-3 ml-0 sm:ml-9">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1.5 text-xs font-medium py-1 px-1.5 -ml-1.5 rounded-lg hover:bg-[var(--surface-2)] transition-colors focus:outline-none focus-visible:ring-1"
+        style={{ color: isActivelyThinking ? "var(--text)" : "var(--text-2)" }}
+      >
+        <Sparkles size={13} className={isActivelyThinking ? "animate-pulse shrink-0" : "shrink-0"} style={{ color: "var(--accent)" }} />
+        <span>
+          {isActivelyThinking
+            ? `Thinking${elapsed > 0 ? `… ${elapsed}s` : "…"}`
+            : `Thought for ${displaySec} ${displaySec === 1 ? "second" : "seconds"}`}
+        </span>
+        {open ? <ChevronDown size={13} className="opacity-70" /> : <ChevronRight size={13} className="opacity-70" />}
+      </button>
+      {isActivelyThinking && !open && thinking.length > 0 && (
+        <div
+          className="mt-1 ml-1 pl-3 border-l-2 text-[11.5px] leading-relaxed line-clamp-2"
+          style={{ borderColor: "var(--border-strong)", color: "var(--text-3)" }}
+        >
+          {thinking.slice(-240).trim()}
+        </div>
+      )}
+      {open && (
+        <div
+          className="mt-1.5 ml-1 pl-3 border-l-2 text-xs whitespace-pre-wrap leading-relaxed max-h-80 overflow-y-auto"
+          style={{ borderColor: "var(--border-strong)", color: "var(--text-3)" }}
+        >
+          {thinking}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CreatingArtifactRow({ title, type, chars }: { title: string; type: string; chars: number }) {
+  const [secs, setSecs] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setSecs((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const fileLabel = artifactFilename(title, type);
+
+  return (
+    <div className="mt-2.5 flex items-center gap-2.5 text-xs py-1.5" style={{ color: "var(--text-2)" }}>
+      <span
+        className="w-5 h-5 rounded-md flex items-center justify-center shrink-0 animate-pulse"
+        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+      >
+        <FileCode2 size={12} />
+      </span>
+      <span className="font-medium truncate" style={{ color: "var(--text)" }}>
+        Creating {fileLabel}
+      </span>
+      <span className="tabular-nums text-[11px] shrink-0" style={{ color: "var(--text-3)" }}>
+        {secs > 0 ? `${secs}s` : "writing…"} · {chars.toLocaleString()} chars
+      </span>
+    </div>
+  );
+}
+
 export function MessageItem({
   message,
   streaming,
@@ -108,6 +230,8 @@ export function MessageItem({
   onSwitchVersion,
   conversationId,
   onArtifactSaved,
+  onFollowUp,
+  isLastAssistant = false,
   ephemeral = false,
 }: {
   message: UiMessage;
@@ -120,6 +244,8 @@ export function MessageItem({
   onSwitchVersion?: (id: string, version: number) => void;
   conversationId?: string | null;
   onArtifactSaved?: (messageId: string, artifact: UiArtifact) => void;
+  onFollowUp?: (prompt: string) => void;
+  isLastAssistant?: boolean;
   /** Incognito messages are not persisted, so server-backed feedback is hidden. */
   ephemeral?: boolean;
 }) {
@@ -355,6 +481,25 @@ export function MessageItem({
     message.truncated ?? (message.meta as { truncated?: boolean } | null | undefined)?.truncated,
   );
 
+  const stepsList: UiTurnStep[] = useMemo(() => {
+    const fromMeta = (message.meta as { steps?: UiTurnStep[] } | null | undefined)?.steps;
+    const raw = message.steps && message.steps.length > 0 ? message.steps : Array.isArray(fromMeta) ? fromMeta : [];
+    return raw;
+  }, [message.meta, message.steps]);
+
+  const storedThoughtSeconds =
+    message.thoughtSeconds ??
+    ((message.meta as { thoughtSeconds?: number } | null | undefined)?.thoughtSeconds);
+
+  const trimmedVisible = visibleContent.trim();
+  const visibleWordCount = trimmedVisible ? trimmedVisible.split(/\s+/).length : 0;
+  const followUps =
+    streaming || !isLastAssistant || !onFollowUp || visibleWordCount < 18
+      ? []
+      : buildFollowUps(visibleContent, artifactsList.length > 0);
+
+  const isActivelyThinking = Boolean(streaming && message.thinking && !visibleContent && !buildingArtifact);
+
   return (
     <div className="group fade-in">
       {isUser ? (
@@ -445,10 +590,31 @@ export function MessageItem({
           </div>
 
           {message.thinking && !thinkingError && (
-            <details className="mb-3 ml-0 sm:ml-9 rounded-xl border" style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}>
-              <summary className="px-3.5 py-2.5 text-xs cursor-pointer select-none" style={{ color: "var(--text-2)" }}>Reasoning summary</summary>
-              <div className="px-3.5 pb-3 text-xs whitespace-pre-wrap" style={{ color: "var(--text-3)" }}>{message.thinking}</div>
-            </details>
+            <ThinkingTrace
+              thinking={message.thinking}
+              isActivelyThinking={isActivelyThinking}
+              storedSeconds={storedThoughtSeconds}
+            />
+          )}
+
+          {stepsList.length > 0 && (
+            <div className="mb-2.5 ml-0 sm:ml-9 flex flex-wrap items-center gap-x-3 gap-y-1">
+              {stepsList.map((st, idx) => (
+                <span key={idx} className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--text-3)" }}>
+                  {st.kind === "search" ? (
+                    <Globe size={11} />
+                  ) : st.kind === "read" ? (
+                    <BookOpen size={11} />
+                  ) : st.kind === "artifact" ? (
+                    <FileCode2 size={11} />
+                  ) : (
+                    <Brain size={11} />
+                  )}
+                  <span>{st.label}</span>
+                  {st.detail && <span className="opacity-70">· {st.detail}</span>}
+                </span>
+              ))}
+            </div>
           )}
 
           {visibleContent || artifactsList.length > 0 || unsavedInlineArtifact ? (
@@ -489,22 +655,11 @@ export function MessageItem({
                 </details>
               )}
               {buildingArtifact && (
-                <div className="mt-3 rounded-2xl border p-3.5" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
-                  <div className="flex items-center gap-2.5 text-xs font-medium" style={{ color: "var(--accent)" }}>
-                    <span className="inline-block w-3 h-3 rounded-full border-2 border-t-transparent animate-spin shrink-0" style={{ borderColor: "var(--accent)", borderTopColor: "transparent" }} />
-                    <span>Building {inlineArtMeta?.type ?? "artifact"}: {inlineArtMeta?.title ?? "Generating…"}</span>
-                    {inlineArtMeta && (
-                      <span className="ml-auto text-[11px] font-normal tabular-nums" style={{ color: "var(--text-3)" }}>
-                        {inlineArtMeta.body.length.toLocaleString()} chars
-                      </span>
-                    )}
-                  </div>
-                  {inlineArtMeta?.body && (
-                    <pre className="mt-2.5 max-h-40 overflow-hidden text-[11px] leading-relaxed whitespace-pre-wrap rounded-lg p-2.5" style={{ background: "var(--surface-2)", color: "var(--text-2)" }}>
-                      {inlineArtMeta.body.slice(-600)}
-                    </pre>
-                  )}
-                </div>
+                <CreatingArtifactRow
+                  title={inlineArtMeta?.title ?? "Generating document"}
+                  type={inlineArtMeta?.type ?? "markdown"}
+                  chars={inlineArtMeta?.body.length ?? 0}
+                />
               )}
               {unsavedInlineArtifact && inlineArtMeta && (
                 <div className="mt-3 rounded-2xl border p-3.5 space-y-2.5" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
@@ -560,20 +715,33 @@ export function MessageItem({
                 </div>
               )}
               {artifactsList.map((art) => (
-                <div key={art.id} className="artifact-inline mt-4 flex items-center gap-3 rounded-2xl border p-3" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
-                  <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
-                    <FileCode2 size={19} />
+                <div
+                  key={art.id}
+                  onClick={() => onOpenArtifact?.(art.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onOpenArtifact?.(art.id);
+                    }
+                  }}
+                  className="artifact-inline mt-4 flex items-center gap-3 rounded-2xl border p-3.5 cursor-pointer"
+                  style={{ borderColor: "var(--border)", background: "var(--surface-2)" }}
+                >
+                  <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
+                    <FileCode2 size={18} />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium truncate" style={{ color: "var(--text)" }}>{art.title}</div>
-                    <div className="text-[11px] capitalize" style={{ color: "var(--text-3)" }}>
-                      {art.type} · v{art.version ?? 1}
+                    <div className="text-[11px]" style={{ color: "var(--text-3)" }}>
+                      {art.type === "markdown" ? "Document" : "Artifact"} · {art.type.toUpperCase()} · v{art.version ?? 1}
                     </div>
                   </div>
                   {onOpenArtifact && (
-                    <button onClick={() => onOpenArtifact(art.id)} className="btn btn-secondary text-xs shrink-0">
+                    <span className="btn btn-secondary text-xs shrink-0">
                       Open <ArrowUpRight size={13} />
-                    </button>
+                    </span>
                   )}
                 </div>
               ))}
@@ -588,21 +756,12 @@ export function MessageItem({
               {displayError}
             </div>
           ) : buildingArtifact ? (
-            <div className="ml-0 sm:ml-9 rounded-2xl border p-3.5" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
-              <div className="flex items-center gap-2.5 text-xs font-medium" style={{ color: "var(--accent)" }}>
-                <span className="inline-block w-3 h-3 rounded-full border-2 border-t-transparent animate-spin shrink-0" style={{ borderColor: "var(--accent)", borderTopColor: "transparent" }} />
-                <span>Building {inlineArtMeta?.type ?? "artifact"}: {inlineArtMeta?.title ?? "Generating…"}</span>
-                {inlineArtMeta && (
-                  <span className="ml-auto text-[11px] font-normal tabular-nums" style={{ color: "var(--text-3)" }}>
-                    {inlineArtMeta.body.length.toLocaleString()} chars
-                  </span>
-                )}
-              </div>
-              {inlineArtMeta?.body && (
-                <pre className="mt-2.5 max-h-40 overflow-hidden text-[11px] leading-relaxed whitespace-pre-wrap rounded-lg p-2.5" style={{ background: "var(--surface-2)", color: "var(--text-2)" }}>
-                  {inlineArtMeta.body.slice(-600)}
-                </pre>
-              )}
+            <div className="ml-0 sm:ml-9">
+              <CreatingArtifactRow
+                title={inlineArtMeta?.title ?? "Generating document"}
+                type={inlineArtMeta?.type ?? "markdown"}
+                chars={inlineArtMeta?.body.length ?? 0}
+              />
             </div>
           ) : streaming ? (
             <div className="ml-0 sm:ml-9 text-sm" style={{ color: "var(--text-3)" }}>
@@ -675,7 +834,27 @@ export function MessageItem({
                     <GitBranch size={13} />
                   </IconButton>
                 )}
+                {visibleWordCount >= 40 && (
+                  <span className="ml-2 text-[10.5px] tabular-nums" style={{ color: "var(--text-3)" }}>
+                    {visibleWordCount.toLocaleString()} words · {Math.max(1, Math.round(visibleWordCount / 220))}m read
+                  </span>
+                )}
               </div>
+              {followUps.length > 0 && (
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {followUps.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => onFollowUp?.(q)}
+                      className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11.5px] transition-colors hover:bg-[var(--surface-2)]"
+                      style={{ borderColor: "var(--border)", color: "var(--text-2)" }}
+                    >
+                      <ArrowRight size={11} style={{ color: "var(--accent)" }} /> {q}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

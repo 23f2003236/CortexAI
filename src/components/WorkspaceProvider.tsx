@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext, useEffect, useState, useCallback } from "react";
+import { applyThemeToDom, applyFontsToDom } from "@/lib/appearance";
 
 export interface SessionUser {
   id: string;
@@ -56,14 +57,10 @@ export function WorkspaceProvider({ user, children }: { user: SessionUser; child
     }
   }, []);
 
-  // Sync server appearance preference (defaulting to 'midnight') onto <html> and localStorage.
+  // Sync server appearance preference & local fonts onto <html> cleanly.
   useEffect(() => {
-    const pref = current.appearance || "midnight";
-    localStorage.setItem("cortex-appearance", pref);
-    const osDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const isDark = pref === "midnight" || pref === "dark" || (pref === "system" && osDark);
-    document.documentElement.classList.toggle("dark", isDark);
-    document.documentElement.classList.toggle("midnight", pref === "midnight");
+    applyThemeToDom(current.appearance || "midnight");
+    applyFontsToDom();
   }, [current.appearance]);
 
   // Ctrl/Cmd+K global shortcut

@@ -5,6 +5,7 @@ import { useSearchParams, useRouter } from "next/navigation";
 import { Loader2, UserRound, Palette, Brain, ShieldCheck, BarChart3, Download, Trash2, Plus, Save, Pencil, Check, KeyRound } from "lucide-react";
 import { useWorkspace } from "@/components/WorkspaceProvider";
 import { useToast } from "@/components/Toast";
+import { THEMES, UI_FONTS, CHAT_FONTS, applyThemeToDom, applyFontsToDom } from "@/lib/appearance";
 
 type Tab = "profile" | "appearance" | "memory" | "privacy" | "usage";
 
@@ -31,6 +32,8 @@ function SettingsInner({ initialTab }: { initialTab: Tab }) {
 
   // appearance
   const [appearance, setAppearance] = useState(user.appearance || "midnight");
+  const [uiFont, setUiFont] = useState(() => (typeof window !== "undefined" ? localStorage.getItem("cortex-ui-font") || "sans" : "sans"));
+  const [chatFont, setChatFont] = useState(() => (typeof window !== "undefined" ? localStorage.getItem("cortex-chat-font") || "sans" : "sans"));
 
   // security
   const [currentPassword, setCurrentPassword] = useState("");
@@ -73,11 +76,20 @@ function SettingsInner({ initialTab }: { initialTab: Tab }) {
 
   function applyAppearance(value: string) {
     setAppearance(value);
-    localStorage.setItem("cortex-appearance", value);
-    const dark = value === "midnight" || value === "dark" || (value === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-    document.documentElement.classList.toggle("dark", dark);
-    document.documentElement.classList.toggle("midnight", value === "midnight");
+    applyThemeToDom(value);
     saveProfile({ appearance: value }, "Appearance saved");
+  }
+
+  function applyUiFont(value: string) {
+    setUiFont(value);
+    applyFontsToDom(value, chatFont);
+    toast("Interface font updated", "success");
+  }
+
+  function applyChatFont(value: string) {
+    setChatFont(value);
+    applyFontsToDom(uiFont, value);
+    toast("Response font updated", "success");
   }
 
   async function addMemory() {
@@ -272,42 +284,106 @@ function SettingsInner({ initialTab }: { initialTab: Tab }) {
         )}
 
         {tab === "appearance" && (
-          <div className="card p-5 space-y-4">
-            <div>
-              <div className="text-sm font-medium mb-1" style={{ color: "var(--text)" }}>Theme</div>
-              <p className="text-xs mb-3" style={{ color: "var(--text-3)" }}>
-                Choose your workspace surface style. Midnight Snowfall is enabled by default.
-              </p>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                {[
-                  { id: "midnight", label: "Midnight Snow", desc: "Obsidian dark + subtle snowfall", dot: "#08080a" },
-                  { id: "dark", label: "Warm Dark", desc: "Charcoal studio tone", dot: "#1b1917" },
-                  { id: "light", label: "Light", desc: "Warm parchment paper", dot: "#f5f2ec" },
-                  { id: "system", label: "System", desc: "Match device setting", dot: "linear-gradient(135deg, #f5f2ec 50%, #1b1917 50%)" },
-                ].map((o) => {
-                  const active = appearance === o.id;
-                  return (
-                    <button
-                      key={o.id}
-                      onClick={() => applyAppearance(o.id)}
-                      className="flex flex-col items-start gap-1.5 rounded-xl p-3 text-left transition-all"
-                      style={{
-                        background: active ? "var(--accent-soft)" : "var(--surface-2)",
-                        color: active ? "var(--text)" : "var(--text-2)",
-                        border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
-                      }}
-                    >
-                      <div className="flex items-center justify-between w-full">
-                        <span className="w-4 h-4 rounded-full border shrink-0" style={{ background: o.dot, borderColor: "var(--border-strong)" }} />
-                        {active && <Check size={13} style={{ color: "var(--accent)" }} />}
-                      </div>
-                      <div className="text-xs font-medium mt-0.5">{o.label}</div>
-                      <div className="text-[10.5px] leading-snug" style={{ color: "var(--text-3)" }}>{o.desc}</div>
-                    </button>
-                  );
-                })}
+          <div className="space-y-4">
+            <div className="card p-5 space-y-4">
+              <div>
+                <div className="text-sm font-medium mb-1" style={{ color: "var(--text)" }}>Theme ({THEMES.length - 1} themes + System)</div>
+                <p className="text-xs mb-3" style={{ color: "var(--text-3)" }}>
+                  Choose your workspace palette and ambient particle mood. Midnight Snowfall is enabled by default.
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                  {THEMES.map((o) => {
+                    const active = appearance === o.id;
+                    return (
+                      <button
+                        key={o.id}
+                        onClick={() => applyAppearance(o.id)}
+                        className="flex flex-col items-start gap-1.5 rounded-xl p-3 text-left transition-all"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                          color: active ? "var(--text)" : "var(--text-2)",
+                          border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between w-full">
+                          <span className="w-4 h-4 rounded-full border shrink-0" style={{ background: o.dot, borderColor: "var(--border-strong)" }} />
+                          <div className="flex items-center gap-1">
+                            {o.particleLabel && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded-full" style={{ background: "var(--surface)", color: "var(--text-3)" }}>
+                                {o.particleLabel}
+                              </span>
+                            )}
+                            {active && <Check size={13} style={{ color: "var(--accent)" }} />}
+                          </div>
+                        </div>
+                        <div className="text-xs font-medium mt-0.5">{o.label}</div>
+                        <div className="text-[10.5px] leading-snug" style={{ color: "var(--text-3)" }}>{o.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <p className="text-xs mt-3" style={{ color: "var(--text-3)" }}>Your choice is remembered across sessions on this device.</p>
+            </div>
+
+            <div className="card p-5 space-y-5">
+              <div>
+                <div className="text-sm font-medium mb-1" style={{ color: "var(--text)" }}>Interface font</div>
+                <p className="text-xs mb-3" style={{ color: "var(--text-3)" }}>Controls navigation, buttons, and workspace UI chrome.</p>
+                <div className="grid sm:grid-cols-3 gap-2.5">
+                  {UI_FONTS.map((f) => {
+                    const active = uiFont === f.id;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => applyUiFont(f.id)}
+                        className="rounded-xl p-3 text-left transition-all"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                          border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
+                          color: "var(--text)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold">{f.label}</span>
+                          {active && <Check size={13} style={{ color: "var(--accent)" }} />}
+                        </div>
+                        <div className="text-[11px] mt-1" style={{ color: "var(--text-3)" }}>{f.sample}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="border-t pt-4" style={{ borderColor: "var(--border)" }}>
+                <div className="text-sm font-medium mb-1" style={{ color: "var(--text)" }}>Response font</div>
+                <p className="text-xs mb-3" style={{ color: "var(--text-3)" }}>Typography used for CORTEX answers and Markdown artifacts.</p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {CHAT_FONTS.map((f) => {
+                    const active = chatFont === f.id;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => applyChatFont(f.id)}
+                        className="rounded-xl p-3 text-left transition-all"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                          border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
+                          color: "var(--text)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold">{f.label}</span>
+                          {active && <Check size={13} style={{ color: "var(--accent)" }} />}
+                        </div>
+                        <div className="text-[11px] mt-1" style={{ color: "var(--text-3)" }}>{f.sample}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <p className="text-xs" style={{ color: "var(--text-3)" }}>Preferences apply instantly and persist across sessions.</p>
             </div>
           </div>
         )}

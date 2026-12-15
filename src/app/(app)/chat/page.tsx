@@ -10,7 +10,8 @@ export default async function NewChatPage({
   searchParams: Promise<{ assistant?: string }>;
 }) {
   const { assistant: assistantId } = await searchParams;
-  const user = await getSessionUser();
+  // Skip duplicate auth DB query on normal /chat navigation; (app)/layout already verifies session.
+  const user = assistantId ? await getSessionUser() : null;
   const row = user && assistantId
     ? await prisma.assistant.findFirst({
         where: { id: assistantId, OR: [{ userId: user.id }, { isPublic: true }] },

@@ -244,7 +244,7 @@ const FAQS = [
   },
   {
     q: "Which AI models are available, and how does Auto routing work?",
-    a: "You can choose between Nemotron 3.5 Super, Nemotron 3 Ultra (1M context), Nemotron 3 Nano Omni (vision & audio), Nemotron 3.5 Lightning, Nemotron 3.5 Bolt, and Mistral Large 4 (1T), or pick Auto so the server routes each message to the optimal model for coding, vision, long context, or speed.",
+    a: "You can choose between Nemotron 3.5 Super, Nemotron 3 Ultra (1M context), Nemotron 3 Nano Omni (vision & audio), Nemotron 3.5 Lightning, and Mistral Large 4 (1T), or pick Auto so the server routes each message to the optimal model for coding, vision, long context, or speed.",
   },
   {
     q: "Are interactive Artifacts safe to run and share?",

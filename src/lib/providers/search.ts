@@ -305,7 +305,7 @@ async function optionalApiSearch(query: string, num: number): Promise<WebSearchR
 
 /** Bing XML RSS search — reliable on cloud datacenter IPs (Vercel/AWS) without JS/CAPTCHA gates. */
 async function bingRssSearch(query: string, num: number): Promise<WebSearchResult[]> {
-  const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&mkt=en-US`;
+  const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&mkt=en-US&setlang=en`;
   const res = await fetch(url, {
     headers: { 'User-Agent': BROWSER_UA, Accept: 'application/rss+xml, application/xml, text/xml', 'Accept-Language': 'en-US,en;q=0.9' },
     signal: timeoutSignal(12_000),
@@ -327,6 +327,8 @@ async function bingRssSearch(query: string, num: number): Promise<WebSearchResul
     const title = stripTags(/<title>([\s\S]*?)<\/title>/i.exec(item)?.[1] ?? '') || hostName;
     const snippet = stripTags(/<description>([\s\S]*?)<\/description>/i.exec(item)?.[1] ?? '');
     const pubDate = stripTags(/<pubDate>([\s\S]*?)<\/pubDate>/i.exec(item)?.[1] ?? '');
+    // Skip clearly localized job-board spam when searching general English topics
+    if (/linkedin\.com\/jobs/i.test(target) && !/\b(job|jobs|career|salary|hiring)\b/i.test(query)) continue;
     out.push({ url: target, title, snippet, hostName, date: pubDate, rank: out.length });
     if (out.length >= num) break;
   }
@@ -471,6 +473,22 @@ async function wikipediaSearch(query: string, num: number): Promise<WebSearchRes
   }));
 }
 
+function rankRelevance(query: string, item: WebSearchResult): number {
+  const stop = new Set(['what', 'which', 'about', 'with', 'from', 'that', 'this', 'have', 'like', 'complete', 'guide', 'explain', 'give']);
+  const tokens = query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !stop.has(w));
+  if (tokens.length === 0) return 1;
+  const hay = `${item.title} ${item.snippet}`.toLowerCase();
+  let hits = 0;
+  for (const tok of tokens) {
+    if (hay.includes(tok)) hits++;
+  }
+  return hits / tokens.length;
+}
+
 export async function webSearch(query: string, num = 6, recencyDays?: number): Promise<WebSearchResult[]> {
   const capped = Math.min(Math.max(num, 1), 20);
   const apiRes = await optionalApiSearch(query, capped).catch(() => null);
@@ -485,16 +503,37 @@ export async function webSearch(query: string, num = 6, recencyDays?: number): P
     () => wikipediaSearch(query, capped),
   ];
 
+  let collected: WebSearchResult[] = [];
   let lastErr: unknown = null;
   for (const runEngineFn of engines) {
     try {
       const results = await runEngineFn();
-      if (results.length > 0) return results;
+      if (results.length > 0) {
+        collected = results;
+        break;
+      }
     } catch (e) {
       lastErr = e;
     }
   }
-  throw normalizeErrorFallback(lastErr ?? new Error('No web results returned'), 'Web search failed');
+
+  if (collected.length === 0) {
+    throw normalizeErrorFallback(lastErr ?? new Error('No web results returned'), 'Web search failed');
+  }
+
+  // If primary web results look thin on topical keyword overlap, supplement with authoritative Wikipedia hits.
+  const strongCount = collected.filter((r) => rankRelevance(query, r) >= 0.45).length;
+  if (strongCount < Math.min(2, capped)) {
+    const wikiExtra = await wikipediaSearch(query, Math.min(3, capped)).catch(() => []);
+    for (const w of wikiExtra) {
+      if (!collected.some((c) => c.url === w.url)) collected.push(w);
+    }
+  }
+
+  return collected
+    .sort((a, b) => rankRelevance(query, b) - rankRelevance(query, a) || a.rank - b.rank)
+    .slice(0, capped)
+    .map((r, i) => ({ ...r, rank: i }));
 }
 
 // ---------- real page reading ----------

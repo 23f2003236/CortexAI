@@ -1,7 +1,10 @@
 import { prisma } from '@/lib/db';
 import { requireUser, jsonError, sameOrigin } from '@/lib/auth';
 
-const APPEARANCES = new Set(['midnight', 'light', 'dark', 'system']);
+const APPEARANCES = new Set([
+  'midnight', 'obsidian', 'nord', 'emerald', 'ocean', 'crimson', 'cyber',
+  'dark', 'sepia', 'light', 'system',
+]);
 
 export async function PATCH(req: Request) {
   if (!sameOrigin(req)) return jsonError('Cross-origin request rejected', 403);
