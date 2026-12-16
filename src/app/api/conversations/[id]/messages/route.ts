@@ -3,10 +3,10 @@ import { requireUser, sameOrigin } from '@/lib/auth';
 import { rateLimit } from '@/lib/ratelimit';
 import { sseStream } from '@/lib/sse';
 import { runEngine, type EngineEvent } from '@/lib/chatEngine';
-import { parseArtifactTags, createArtifactFromParsed } from '@/lib/artifacts';
+import { parseArtifactTags, createArtifactFromParsed, cleanupAbandonedConversationArtifacts } from '@/lib/artifacts';
 import { generateConversationTitle, recordUsage } from '@/lib/titles';
 import { looksLikeMemoryRequest, rememberFromMessage } from '@/lib/memory';
-import { retrieveFromProject, buildKnowledgeContext } from '@/lib/rag';
+import { retrieveFromProject, buildKnowledgeContext, retrieveProjectWorkspaceDigest } from '@/lib/rag';
 import { refreshRollingSummary } from '@/lib/summary';
 import { resolvePath } from '@/lib/storage';
 import type { ImageForAnalysis } from '@/lib/vision';
@@ -102,6 +102,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   let convSummary = conversation.summary;
   let convSummaryMessageId = conversation.summaryMessageId;
+  const abandonedArtifactIds: string[] = [];
 
   if (!isContinue && reviseMessageId) {
     const idx = historyRows.findIndex((m) => m.id === reviseMessageId && m.role === 'user');
@@ -109,6 +110,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const target = historyRows[idx];
     if (target.content !== content) {
       await prisma.messageRevision.create({ data: { messageId: target.id, content: target.content } });
+    }
+    for (const removed of historyRows.slice(idx + 1)) {
+      if (removed.role === 'assistant') {
+        const rmMeta = parseMessageMeta(removed.meta);
+        if ((rmMeta.artifact as { id?: string } | undefined)?.id) {
+          abandonedArtifactIds.push(String((rmMeta.artifact as { id: string }).id));
+        }
+        if (Array.isArray(rmMeta.artifacts)) {
+          for (const a of rmMeta.artifacts as Array<{ id?: string }>) {
+            if (a?.id) abandonedArtifactIds.push(String(a.id));
+          }
+        }
+      }
     }
     // delete everything after this message (cascade removes revisions/sources)
     const toDelete = historyRows.slice(idx + 1).map((m) => m.id);
@@ -137,6 +151,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const last = historyRows[historyRows.length - 1];
     if (last?.role === 'assistant') {
       const previousMeta = parseMessageMeta(last.meta);
+      if ((previousMeta.artifact as { id?: string } | undefined)?.id) {
+        abandonedArtifactIds.push(String((previousMeta.artifact as { id: string }).id));
+      }
+      if (Array.isArray(previousMeta.artifacts)) {
+        for (const a of previousMeta.artifacts as Array<{ id?: string }>) {
+          if (a?.id) abandonedArtifactIds.push(String(a.id));
+        }
+      }
       const versions = Array.isArray(previousMeta.versions) ? previousMeta.versions : [];
       if (last.content.trim()) {
         retainedVersions = [
@@ -148,8 +170,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             stopped: last.stopped,
             truncated: Boolean(previousMeta.truncated),
             codeRun: previousMeta.codeRun,
-            artifact: previousMeta.artifact,
-            artifacts: previousMeta.artifacts,
             knowledge: previousMeta.knowledge,
             sources: last.sources.map((s) => ({
               url: s.url,
@@ -167,6 +187,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       await prisma.conversationMessage.delete({ where: { id: last.id } });
       historyRows = historyRows.slice(0, -1);
     }
+  }
+
+  if (abandonedArtifactIds.length > 0) {
+    await cleanupAbandonedConversationArtifacts(abandonedArtifactIds, { userId: user.id, conversationId });
   }
 
   const isRegenOnly = Boolean(regenerate) && !reviseMessageId && historyRows[historyRows.length - 1]?.role === 'user' && historyRows[historyRows.length - 1]?.content === content;
@@ -209,12 +233,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   // A continuation belongs to the same user turn, so retrieval uses that turn.
   const promptContent = isContinue ? userMessage.content : content;
 
-  // ---------- project knowledge (RAG) ----------
+  // ---------- project knowledge (RAG) + interconnected sibling chats ----------
   let knowledgeContext: string | null = null;
   let knowledgeSources: Array<{ n: number; fileId: string; fileName: string; idx: number; href: string }> | null = null;
+  let projectWorkspaceDigest: string | null = null;
   if (conversation.projectId) {
     try {
-      const retrieved = await retrieveFromProject(conversation.projectId, user.id, promptContent, 8);
+      const [retrieved, digest] = await Promise.all([
+        retrieveFromProject(conversation.projectId, user.id, promptContent, 8),
+        retrieveProjectWorkspaceDigest(conversation.projectId, conversationId, user.id, promptContent),
+      ]);
       if (retrieved.length > 0) {
         knowledgeContext = buildKnowledgeContext(retrieved);
         knowledgeSources = retrieved.map((r, i) => ({
@@ -225,6 +253,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           href: `/projects/${conversation.projectId}?file=${r.fileId}`,
         }));
       }
+      projectWorkspaceDigest = digest;
     } catch {
       // retrieval failure must not break the chat
     }
@@ -244,6 +273,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (memories.length > 0) baseSystemParts.push({ label: 'Saved memories about the user', text: memories.map((m) => `- ${m.content}`).join('\n') });
   }
   if (conversation.project?.instructions) baseSystemParts.push({ label: 'Project instructions', text: conversation.project.instructions });
+  if (projectWorkspaceDigest) {
+    baseSystemParts.push({
+      label: 'Connected project workspace (sibling chats & artifacts)',
+      text: `This chat belongs to the Project "${conversation.project?.name ?? 'Project'}". You can reference context from sibling threads and deliverables in this project when relevant:\n\n${projectWorkspaceDigest}`,
+    });
+  }
   if (user.memoryEnabled && !isContinue && looksLikeMemoryRequest(content)) {
     baseSystemParts.push({
       label: 'Memory behavior',
@@ -259,6 +294,31 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     storagePath: resolvePath(a.storagePath),
   }));
   const docForEngine = docAtts.map((a) => ({ id: a.id, fileName: a.fileName, textContent: a.textContent }));
+
+  // When continuing an interrupted turn that cut off mid-artifact, feed the partial
+  // artifact draft back into continueFrom so continuation updates the same artifact.
+  const continuePriorMeta = isContinue && continueTarget ? parseMessageMeta(continueTarget.meta) : {};
+  let continueDraftContext: { artifactId: string; type: string; title: string; body: string } | null = null;
+  if (isContinue && continueTarget && !/<cortex[-_]artifact\b/i.test(continueTarget.content)) {
+    const targetId =
+      typeof continuePriorMeta.incompleteArtifactId === 'string'
+        ? continuePriorMeta.incompleteArtifactId
+        : undefined;
+    if (targetId) {
+      const incompleteArt = await prisma.artifact.findFirst({
+        where: { id: targetId, userId: user.id },
+        include: { versions: { orderBy: { version: 'desc' }, take: 1, select: { content: true } } },
+      });
+      if (incompleteArt && incompleteArt.versions[0]?.content) {
+        continueDraftContext = {
+          artifactId: incompleteArt.id,
+          type: incompleteArt.type,
+          title: incompleteArt.title,
+          body: incompleteArt.versions[0].content,
+        };
+      }
+    }
+  }
 
   const assistantMessage = isContinue && continueTarget
     ? continueTarget
@@ -328,6 +388,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           .catch(() => {}) as Promise<void>;
       };
 
+      const effectiveContinueFrom = isContinue && continueTarget
+        ? continueDraftContext
+          ? `${continueTarget.content}\n\n<cortex-artifact type="${continueDraftContext.type}" title="${continueDraftContext.title}">\n${continueDraftContext.body}`.trim()
+          : continueTarget.content
+        : null;
+
       engineResult = await runEngine(
         {
           userContent: isContinue ? userMessage.content : isRegenOnly || reviseMessageId ? (historyRows[historyRows.length - 1]?.content ?? content) : content,
@@ -342,7 +408,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           model: isContinue ? (existingModelLock ?? continueTarget?.model ?? effectiveModel) : effectiveModel,
           systemParts,
           knowledgeContext,
-          continueFrom: isContinue ? continueTarget!.content : null,
+          continueFrom: effectiveContinueFrom,
           userId: user.id,
           signal,
         },
@@ -359,32 +425,47 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       );
       await checkpointChain;
 
-      // ---------- artifact handling (supports multiple artifacts per turn; recover unclosed blocks) ----------
-      const parsedArt = parseArtifactTags(engineResult.content, { recoverUnclosed: true });
+      // ---------- artifact handling (deduplicates & updates existing conversation artifacts) ----------
+      const rawArtifactInput =
+        isContinue && continueDraftContext && !/<cortex[-_]artifact\b/i.test(engineResult.content)
+          ? `<cortex-artifact type="${continueDraftContext.type}" title="${continueDraftContext.title}">\n${joinContinuation(continueDraftContext.body, engineResult.content)}`
+          : engineResult.content;
+      const hadUnclosedArtifact =
+        /<cortex[-_]artifact\b/i.test(rawArtifactInput) && !/<\/cortex[-_]artifact>/i.test(rawArtifactInput);
+      const parsedArt = parseArtifactTags(rawArtifactInput, { recoverUnclosed: true });
       const createdArtifacts: Array<{ id: string; title: string; type: string; version: number }> = [];
       for (const parsedItem of parsedArt.artifacts) {
         const created = await createArtifactFromParsed(parsedItem, {
           userId: user.id,
           conversationId,
           projectId: conversation.projectId ?? null,
+          targetArtifactId: isContinue ? (continueDraftContext?.artifactId ?? null) : null,
+          isFollowUpTurn: history.length > 0 && !isContinue && !isRegenOnly,
         });
         if (created) createdArtifacts.push(created);
       }
-      const artifactInfo = createdArtifacts[0] ?? null;
 
-      // Emit artifact readiness immediately so the client doesn't wait for memory/title calls.
+      // Merge artifact lists cleanly by id (no duplicate cards when updating v1 in-place or bumping v2+).
       const priorMeta = parseMessageMeta(continueTarget?.meta);
       const priorArtifacts = Array.isArray(priorMeta.artifacts)
         ? (priorMeta.artifacts as Array<{ id: string; title: string; type: string; version: number }>)
         : [];
-      const allArtifacts = [...priorArtifacts, ...createdArtifacts];
+      const mergedMap = new Map<string, { id: string; title: string; type: string; version: number }>();
+      for (const a of priorArtifacts) mergedMap.set(a.id, a);
+      for (const a of createdArtifacts) mergedMap.set(a.id, a);
+      const allArtifacts = Array.from(mergedMap.values());
+      const resolvedPrimaryArtifact = createdArtifacts[0] ?? allArtifacts[0] ?? null;
       if (allArtifacts.length > 0) {
-        send({ type: 'artifacts_ready', artifact: artifactInfo, artifacts: allArtifacts });
+        send({ type: 'artifacts_ready', artifact: resolvedPrimaryArtifact, artifacts: allArtifacts });
       }
 
       // ---------- persist final content ----------
       const priorContent = isContinue && continueTarget ? continueTarget.content : '';
-      const finalContent = isContinue ? joinContinuation(priorContent, parsedArt.content) : parsedArt.content;
+      const rawAssistantProse =
+        isContinue && continueDraftContext && !/<cortex[-_]artifact\b/i.test(engineResult.content)
+          ? ''
+          : parsedArt.content;
+      const finalContent = isContinue ? joinContinuation(priorContent, rawAssistantProse) : parsedArt.content;
       const effectiveError =
         engineResult.error ??
         (!finalContent.trim() && createdArtifacts.length === 0
@@ -410,6 +491,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         ...(engineResult.steps ?? []),
         ...createdArtifacts.map((a) => ({ kind: 'artifact' as const, label: `Created artifact: ${a.title}`, detail: a.type })),
       ];
+      const stillIncompleteArtifactId =
+        (hadUnclosedArtifact || engineResult.truncated) && createdArtifacts[0]?.id
+          ? createdArtifacts[0].id
+          : null;
 
       await prisma.conversationMessage.update({
         where: { id: assistantMessage.id },
@@ -430,8 +515,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             tokensOut: priorTokensOut + (engineResult.tokensOut ?? 0) || undefined,
             truncated: engineResult.truncated,
             finishReason: engineResult.finishReason ?? null,
+            incompleteArtifactId: stillIncompleteArtifactId,
             ...(engineResult.codeRun ? { codeRun: engineResult.codeRun } : {}),
-            ...(artifactInfo ? { artifact: artifactInfo } : {}),
+            ...(resolvedPrimaryArtifact ? { artifact: resolvedPrimaryArtifact } : {}),
             ...(allArtifacts.length > 0 ? { artifacts: allArtifacts } : {}),
             ...(knowledgeSources ? { knowledge: knowledgeSources } : {}),
             ...(retainedVersions.length > 0 ? { versions: retainedVersions } : {}),
@@ -511,7 +597,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         truncated: engineResult.truncated,
         finishReason: engineResult.finishReason ?? null,
         title,
-        artifact: artifactInfo,
+        artifact: resolvedPrimaryArtifact,
         artifacts: allArtifacts.length > 0 ? allArtifacts : undefined,
         vision: engineResult.vision,
         codeRun: engineResult.codeRun,
@@ -533,10 +619,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           userId: user.id,
           conversationId,
           projectId: conversation.projectId ?? null,
+          targetArtifactId: isContinue ? (continueDraftContext?.artifactId ?? null) : null,
+          isFollowUpTurn: history.length > 0 && !isContinue && !isRegenOnly,
         }).catch(() => null);
         if (created) recoveredArts.push(created);
       }
       const cleanPartial = parsedPartial.content;
+      const catchPriorMeta = isContinue && continueTarget ? parseMessageMeta(continueTarget.meta) : {};
+      const catchPriorArts = Array.isArray(catchPriorMeta.artifacts)
+        ? (catchPriorMeta.artifacts as Array<{ id: string; title: string; type: string; version: number }>)
+        : [];
+      const catchMerged = Array.from(
+        new Map([...catchPriorArts, ...recoveredArts].map((a) => [a.id, a])).values(),
+      );
 
       if (isContinue) {
         const prior = continueTarget?.content ?? '';
@@ -546,7 +641,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             content: joinContinuation(prior, cleanPartial),
             stopped: true,
             error: failure,
-            ...(recoveredArts.length > 0 ? { meta: JSON.stringify({ artifact: recoveredArts[0], artifacts: recoveredArts }) } : {}),
+            ...(catchMerged.length > 0
+              ? {
+                  meta: JSON.stringify({
+                    ...catchPriorMeta,
+                    artifact: recoveredArts[0] ?? catchMerged[0],
+                    artifacts: catchMerged,
+                    incompleteArtifactId: recoveredArts[0]?.id ?? catchPriorMeta.incompleteArtifactId ?? null,
+                  }),
+                }
+              : {}),
           },
         }).catch(() => {});
       } else if (cleanPartial || recoveredArts.length > 0) {
@@ -557,14 +661,22 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             thinking: streamedThinking ? streamedThinking.slice(0, 20_000) : null,
             stopped: true,
             error: failure,
-            ...(recoveredArts.length > 0 ? { meta: JSON.stringify({ artifact: recoveredArts[0], artifacts: recoveredArts }) } : {}),
+            ...(recoveredArts.length > 0
+              ? {
+                  meta: JSON.stringify({
+                    artifact: recoveredArts[0],
+                    artifacts: recoveredArts,
+                    incompleteArtifactId: recoveredArts[0].id,
+                  }),
+                }
+              : {}),
           },
         }).catch(() => {});
       } else {
         await prisma.conversationMessage.delete({ where: { id: assistantMessage.id } }).catch(() => {});
       }
-      if (recoveredArts.length > 0) {
-        send({ type: 'artifacts_ready', artifact: recoveredArts[0], artifacts: recoveredArts });
+      if (catchMerged.length > 0) {
+        send({ type: 'artifacts_ready', artifact: recoveredArts[0] ?? catchMerged[0], artifacts: catchMerged });
       }
       send({ type: 'error', message: e instanceof Error ? e.message : 'Stream failed' });
       send({ type: 'done', messageId: assistantMessage.id, failed: true, truncated: Boolean(cleanPartial || recoveredArts.length > 0) });

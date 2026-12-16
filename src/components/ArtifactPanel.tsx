@@ -54,6 +54,7 @@ export function ArtifactPanel({
   const [patchInstruction, setPatchInstruction] = useState("");
   const [patching, setPatching] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [downloadingFormat, setDownloadingFormat] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [panelWidthPx, setPanelWidthPx] = useState<number | null>(() => {
     if (typeof window === "undefined") return null;
@@ -218,21 +219,45 @@ export function ArtifactPanel({
 
   async function download(format: "raw" | "pdf" | "docx" | "pptx" = "raw") {
     setExportOpen(false);
-    const res = await fetch(`/api/artifacts/${artifact.id}/download?format=${format}`);
-    if (!res.ok) {
-      toast("Download failed", "error");
-      return;
+    if (downloadingFormat) return;
+    setDownloadingFormat(format);
+    try {
+      const res = await fetch(`/api/artifacts/${artifact.id}/download?format=${format}`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        toast(err?.error ? String(err.error) : `Download failed (${res.status})`, "error");
+        return;
+      }
+      const blob = await res.blob();
+      if (blob.size === 0) {
+        toast("Export produced an empty file", "error");
+        return;
+      }
+      const dispo = res.headers.get("Content-Disposition") ?? "";
+      const match = dispo.match(/filename="([^"]+)"/);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const extMap: Record<string, string> = {
+        html: "html",
+        react: "jsx",
+        markdown: "md",
+        svg: "svg",
+        mermaid: "mmd",
+        code: "txt",
+      };
+      const ext = format === "raw" ? (extMap[artifact.type] ?? "txt") : format;
+      a.download = match?.[1] ?? `${artifact.title}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      toast("Download started", "success");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Download failed", "error");
+    } finally {
+      setDownloadingFormat(null);
     }
-    const blob = await res.blob();
-    const dispo = res.headers.get("Content-Disposition") ?? "";
-    const match = dispo.match(/filename="([^"]+)"/);
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    const ext = format === "raw" ? (artifact.type === "html" ? "html" : "txt") : format;
-    a.download = match?.[1] ?? `${artifact.title}.${ext}`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    toast("Download started", "success");
   }
 
   async function share() {
@@ -429,8 +454,8 @@ export function ArtifactPanel({
           </button>
         )}
         <div className="relative">
-          <button onClick={() => setExportOpen((v) => !v)} className="btn btn-secondary text-xs">
-            <Download size={13} /> Export <ChevronDown size={11} className="opacity-70" />
+          <button onClick={() => setExportOpen((v) => !v)} disabled={Boolean(downloadingFormat)} className="btn btn-secondary text-xs">
+            <Download size={13} /> {downloadingFormat ? `Exporting ${downloadingFormat.toUpperCase()}…` : "Export"} <ChevronDown size={11} className="opacity-70" />
           </button>
           {exportOpen && (
             <>

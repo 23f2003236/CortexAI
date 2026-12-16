@@ -88,10 +88,15 @@ function ProjectWorkspaceInner() {
       .catch(() => {
         if (alive) toast("Project not found", "error");
       });
+    const obs = () => {
+      void load();
+    };
+    window.addEventListener("cortex:conversations-updated", obs);
     return () => {
       alive = false;
+      window.removeEventListener("cortex:conversations-updated", obs);
     };
-  }, [projectId, router, toast]);
+  }, [projectId, router, toast, load]);
 
   useEffect(() => {
     if (tab !== "knowledge" || !highlightFile) return;
@@ -195,6 +200,12 @@ function ProjectWorkspaceInner() {
             <button onClick={() => setActiveChat(null)} className="btn btn-primary w-full text-xs mb-2">
               <MessageSquarePlus size={13} /> New project chat
             </button>
+            <div
+              className="rounded-lg border px-2.5 py-2 mb-2.5 text-[11px] leading-snug"
+              style={{ borderColor: "var(--border)", background: "var(--surface-2)", color: "var(--text-3)" }}
+            >
+              Connected workspace: instructions, files &amp; sibling chats are shared across all threads here.
+            </div>
             {data.conversations.length === 0 && <p className="text-xs px-1 py-2" style={{ color: "var(--text-3)" }}>No chats in this project yet.</p>}
             {data.conversations.map((c) => (
               <button
@@ -246,7 +257,10 @@ function ProjectWorkspaceInner() {
                 navigateOnCreate={false}
                 conversation={{ id: "", title: "New project chat", model: null, effort: null, projectId }}
                 projectName={data.project.name}
-                onCreated={() => { load(); }}
+                onCreated={(newId) => {
+                  setActiveChat(newId);
+                  void load();
+                }}
               />
             )}
           </div>

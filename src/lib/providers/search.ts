@@ -474,14 +474,24 @@ async function wikipediaSearch(query: string, num: number): Promise<WebSearchRes
 }
 
 function rankRelevance(query: string, item: WebSearchResult): number {
-  const stop = new Set(['what', 'which', 'about', 'with', 'from', 'that', 'this', 'have', 'like', 'complete', 'guide', 'explain', 'give']);
-  const tokens = query
+  const stop = new Set([
+    'what', 'which', 'about', 'with', 'from', 'that', 'this', 'have', 'like',
+    'complete', 'guide', 'explain', 'give', 'website', 'official', 'search', 'the',
+    'and', 'for', 'are', 'you', 'how', 'can', 'why', 'who', 'where', 'when',
+  ]);
+  const rawTokens = query
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^a-z0-9.\s]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !stop.has(w));
+    .flatMap((w) => {
+      const bare = w.replace(/^\.+|\.+$/g, '');
+      const subs = bare.includes('.') ? [bare, ...bare.split('.')] : [bare];
+      return subs;
+    })
+    .filter((w) => w.length >= 2 && !stop.has(w));
+  const tokens = Array.from(new Set(rawTokens));
   if (tokens.length === 0) return 1;
-  const hay = `${item.title} ${item.snippet}`.toLowerCase();
+  const hay = `${item.title} ${item.snippet} ${item.url}`.toLowerCase();
   let hits = 0;
   for (const tok of tokens) {
     if (hay.includes(tok)) hits++;
@@ -494,7 +504,8 @@ export async function webSearch(query: string, num = 6, recencyDays?: number): P
   const apiRes = await optionalApiSearch(query, capped).catch(() => null);
   if (apiRes && apiRes.length > 0) return apiRes;
 
-  // Cascade across cloud-resilient providers so a single datacenter 403/CAPTCHA never breaks search.
+  // Cascade across cloud-resilient providers; keep falling through if an engine
+  // returns off-topic results so Bing RSS noise never blocks DuckDuckGo hits.
   const engines: Array<() => Promise<WebSearchResult[]>> = [
     () => bingRssSearch(query, capped),
     () => duckDuckGoSearch(query, capped, recencyDays),
@@ -503,15 +514,20 @@ export async function webSearch(query: string, num = 6, recencyDays?: number): P
     () => wikipediaSearch(query, capped),
   ];
 
-  let collected: WebSearchResult[] = [];
+  const collected: WebSearchResult[] = [];
+  const seenUrls = new Set<string>();
   let lastErr: unknown = null;
   for (const runEngineFn of engines) {
     try {
       const results = await runEngineFn();
-      if (results.length > 0) {
-        collected = results;
-        break;
+      for (const r of results) {
+        if (!seenUrls.has(r.url)) {
+          seenUrls.add(r.url);
+          collected.push(r);
+        }
       }
+      const strongCount = collected.filter((r) => rankRelevance(query, r) >= 0.6).length;
+      if (strongCount >= Math.min(2, capped)) break;
     } catch (e) {
       lastErr = e;
     }
@@ -521,12 +537,15 @@ export async function webSearch(query: string, num = 6, recencyDays?: number): P
     throw normalizeErrorFallback(lastErr ?? new Error('No web results returned'), 'Web search failed');
   }
 
-  // If primary web results look thin on topical keyword overlap, supplement with authoritative Wikipedia hits.
-  const strongCount = collected.filter((r) => rankRelevance(query, r) >= 0.45).length;
-  if (strongCount < Math.min(2, capped)) {
+  // If web results still look thin on topical keyword overlap, supplement with authoritative Wikipedia hits.
+  const strongAfterWeb = collected.filter((r) => rankRelevance(query, r) >= 0.5).length;
+  if (strongAfterWeb < Math.min(2, capped)) {
     const wikiExtra = await wikipediaSearch(query, Math.min(3, capped)).catch(() => []);
     for (const w of wikiExtra) {
-      if (!collected.some((c) => c.url === w.url)) collected.push(w);
+      if (!seenUrls.has(w.url)) {
+        seenUrls.add(w.url);
+        collected.push(w);
+      }
     }
   }
 

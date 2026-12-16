@@ -89,21 +89,29 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     };
   });
 
-  if (format === 'pdf') {
-    const pdf = await markdownToPdfBuffer({ title: conversation.title, subtitle, sections });
-    return new Response(new Uint8Array(pdf), {
+  try {
+    if (format === 'pdf') {
+      const pdf = await markdownToPdfBuffer({ title: conversation.title, subtitle, sections });
+      return new Response(new Uint8Array(pdf), {
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${slug}.pdf"`,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const docx = await markdownToDocxBuffer({ title: conversation.title, subtitle, sections });
+    return new Response(new Uint8Array(docx), {
       headers: {
-        'Content-Type': 'application/pdf',
-        'Content-Disposition': `attachment; filename="${slug}.pdf"`,
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'Content-Disposition': `attachment; filename="${slug}.docx"`,
+        'Cache-Control': 'no-store',
       },
     });
+  } catch (err) {
+    console.error(`[conversation export ${format}] failed for ${id}:`, err);
+    const message = err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}`;
+    return Response.json({ error: message }, { status: 500 });
   }
-
-  const docx = await markdownToDocxBuffer({ title: conversation.title, subtitle, sections });
-  return new Response(new Uint8Array(docx), {
-    headers: {
-      'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'Content-Disposition': `attachment; filename="${slug}.docx"`,
-    },
-  });
 }

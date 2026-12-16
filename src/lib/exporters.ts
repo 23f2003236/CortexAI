@@ -50,6 +50,32 @@ export function stripInlineMarkdown(text: string): string {
     .trim();
 }
 
+/** Strip invalid XML 1.0 control bytes and repair any unpaired UTF-16 surrogates. */
+function xmlSafe(text: string): string {
+  const clean = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  let out = '';
+  for (let i = 0; i < clean.length; i++) {
+    const code = clean.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = clean.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += clean[i] + clean[i + 1];
+        i++;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      // skip unpaired low surrogate
+    } else {
+      out += clean[i];
+    }
+  }
+  return out;
+}
+
+/** Code-point safe truncation so multi-byte emojis are never split mid-surrogate. */
+function sliceCodePoints(text: string, maxChars: number): string {
+  return Array.from(xmlSafe(text)).slice(0, maxChars).join('');
+}
+
 function splitTableCells(line: string): string[] {
   return line
     .trim()
@@ -318,20 +344,21 @@ export async function markdownToPdfBuffer(opts: {
           continue;
         }
         if (b.kind === 'table') {
-          const colCount = Math.max(1, b.headers.length);
-          const colW = contentWidth / colCount;
+          const colCount = Math.min(8, Math.max(1, b.headers.length));
+          const colW = Math.max(48, contentWidth / colCount);
           ensurePdfSpace(doc, 46);
           const renderRow = (cells: string[], header: boolean) => {
             const sanitized = Array.from({ length: colCount }, (_, idx) => pdfSafe(stripInlineMarkdown(cells[idx] ?? '')));
             doc.font(header ? 'Helvetica-Bold' : 'Helvetica').fontSize(9);
-            const maxH = Math.max(18, ...sanitized.map((c) => doc.heightOfString(c || ' ', { width: colW - 8 }) + 8));
+            const cellTextW = Math.max(24, colW - 8);
+            const maxH = Math.max(18, ...sanitized.map((c) => doc.heightOfString(c || ' ', { width: cellTextW }) + 8));
             ensurePdfSpace(doc, maxH + 4);
             const y = doc.y;
             if (header) {
               doc.rect(doc.page.margins.left, y, contentWidth, maxH).fill('#ece9f8');
             }
             for (let c = 0; c < colCount; c++) {
-              doc.fillColor(header ? '#2b1d70' : '#242320').text(sanitized[c], doc.page.margins.left + c * colW + 4, y + 4, { width: colW - 8 });
+              doc.fillColor(header ? '#2b1d70' : '#242320').text(sanitized[c] || ' ', doc.page.margins.left + c * colW + 4, y + 4, { width: cellTextW });
             }
             doc.strokeColor('#dcd8cf').lineWidth(0.5).moveTo(doc.page.margins.left, y + maxH).lineTo(doc.page.margins.left + contentWidth, y + maxH).stroke();
             doc.x = doc.page.margins.left;
@@ -363,19 +390,20 @@ export async function markdownToPdfBuffer(opts: {
 // ---------- DOCX export ----------
 
 function parseInlineRuns(text: string): TextRun[] {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g).filter(Boolean);
+  const safe = xmlSafe(text);
+  const tokens = safe.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g).filter(Boolean);
   if (tokens.length === 0) return [new TextRun('')];
   return tokens.map((tok) => {
     if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-      return new TextRun({ text: tok.slice(2, -2), bold: true });
+      return new TextRun({ text: xmlSafe(tok.slice(2, -2)), bold: true });
     }
     if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-      return new TextRun({ text: tok.slice(1, -1), font: 'Courier New', size: 20 });
+      return new TextRun({ text: xmlSafe(tok.slice(1, -1)), font: 'Courier New', size: 20 });
     }
     if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
-      return new TextRun({ text: tok.slice(1, -1), italics: true });
+      return new TextRun({ text: xmlSafe(tok.slice(1, -1)), italics: true });
     }
-    return new TextRun({ text: stripInlineMarkdown(tok) });
+    return new TextRun({ text: xmlSafe(stripInlineMarkdown(tok)) });
   });
 }
 
@@ -386,7 +414,7 @@ export async function markdownToDocxBuffer(opts: {
 }): Promise<Buffer> {
   const children: Array<Paragraph | Table> = [
     new Paragraph({
-      text: opts.title,
+      text: xmlSafe(opts.title),
       heading: HeadingLevel.TITLE,
       spacing: { after: 120 },
     }),
@@ -395,7 +423,7 @@ export async function markdownToDocxBuffer(opts: {
   if (opts.subtitle) {
     children.push(
       new Paragraph({
-        children: [new TextRun({ text: opts.subtitle, color: '666666', size: 20 })],
+        children: [new TextRun({ text: xmlSafe(opts.subtitle), color: '666666', size: 20 })],
         spacing: { after: 240 },
       }),
     );
@@ -435,7 +463,7 @@ export async function markdownToDocxBuffer(opts: {
         const heading = b.level === 1 ? HeadingLevel.HEADING_1 : b.level === 2 ? HeadingLevel.HEADING_2 : HeadingLevel.HEADING_3;
         children.push(
           new Paragraph({
-            text: stripInlineMarkdown(b.text),
+            text: xmlSafe(stripInlineMarkdown(b.text)),
             heading,
             spacing: { before: 200, after: 80 },
           }),
@@ -485,10 +513,10 @@ export async function markdownToDocxBuffer(opts: {
         continue;
       }
       if (b.kind === 'code') {
-        for (const line of b.code.slice(0, 6000).split('\n')) {
+        for (const line of sliceCodePoints(b.code, 6000).split('\n')) {
           children.push(
             new Paragraph({
-              children: [new TextRun({ text: line || ' ', font: 'Courier New', size: 18 })],
+              children: [new TextRun({ text: xmlSafe(line) || ' ', font: 'Courier New', size: 18 })],
               shading: { type: ShadingType.CLEAR, fill: 'F3F1EC', color: 'auto' },
               indent: { left: 180, right: 180 },
               spacing: { after: 20 },
@@ -506,7 +534,7 @@ export async function markdownToDocxBuffer(opts: {
                 shading: header ? { type: ShadingType.CLEAR, fill: 'EAE6FA', color: 'auto' } : undefined,
                 children: [
                   new Paragraph({
-                    children: [new TextRun({ text: stripInlineMarkdown(cells[idx] ?? ''), bold: header, size: 20 })],
+                    children: [new TextRun({ text: xmlSafe(stripInlineMarkdown(cells[idx] ?? '')), bold: header, size: 20 })],
                   }),
                 ],
               }),
@@ -536,16 +564,16 @@ export async function markdownToPptxBuffer(opts: {
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_WIDE';
   pptx.author = 'CORTEX 5+';
-  pptx.title = opts.title;
+  pptx.title = xmlSafe(opts.title);
 
   // Title slide
   const cover = pptx.addSlide();
   cover.background = { color: '17161B' };
   cover.addShape(pptx.ShapeType.rect, { x: 0.7, y: 1.5, w: 0.12, h: 3.1, fill: { color: '7C5CF5' } });
   cover.addText('CORTEX 5+', { x: 1.0, y: 1.45, w: 10, h: 0.4, fontSize: 12, bold: true, color: 'A892FF' });
-  cover.addText(opts.title, { x: 1.0, y: 2.0, w: 11.2, h: 1.8, fontSize: 34, bold: true, color: 'FFFFFF', valign: 'top' });
+  cover.addText(sliceCodePoints(opts.title, 140), { x: 1.0, y: 2.0, w: 11.2, h: 1.8, fontSize: 34, bold: true, color: 'FFFFFF', valign: 'top' });
   if (opts.subtitle) {
-    cover.addText(opts.subtitle, { x: 1.0, y: 4.0, w: 11.2, h: 0.7, fontSize: 15, color: 'C4C0B8' });
+    cover.addText(sliceCodePoints(opts.subtitle, 200), { x: 1.0, y: 4.0, w: 11.2, h: 0.7, fontSize: 15, color: 'C4C0B8' });
   }
 
   const blocks = parseMarkdownBlocks(cleanExportMarkdown(opts.body));
@@ -614,7 +642,7 @@ export async function markdownToPptxBuffer(opts: {
     let topY = 1.3;
     if (spec.bullets.length > 0) {
       const bulletRuns = spec.bullets.map((line) => ({
-        text: line.slice(0, 220),
+        text: sliceCodePoints(line, 220),
         options: { bullet: true, breakLine: true },
       }));
       const h = spec.table || spec.code ? 2.4 : 5.2;
@@ -624,14 +652,14 @@ export async function markdownToPptxBuffer(opts: {
 
     if (spec.table) {
       const rows = [
-        spec.table.headers.map((h) => ({ text: stripInlineMarkdown(h), options: { bold: true, fill: { color: 'EAE6FA' }, color: '2B1D70' } })),
+        spec.table.headers.slice(0, 8).map((h) => ({ text: sliceCodePoints(stripInlineMarkdown(h), 120) || ' ', options: { bold: true, fill: { color: 'EAE6FA' }, color: '2B1D70' } })),
         ...spec.table.rows.map((r) =>
-          spec.table!.headers.map((_, idx) => ({ text: stripInlineMarkdown(r[idx] ?? ''), options: { color: '242320' } })),
+          spec.table!.headers.slice(0, 8).map((_, idx) => ({ text: sliceCodePoints(stripInlineMarkdown(r[idx] ?? ''), 240) || ' ', options: { color: '242320' } })),
         ),
       ];
       slide.addTable(rows, { x: 0.7, y: topY, w: 11.9, fontSize: 12, border: { pt: 0.75, color: 'D9D5CC' } });
     } else if (spec.code) {
-      slide.addText(spec.code, {
+      slide.addText(sliceCodePoints(spec.code, 1400), {
         x: 0.7,
         y: topY,
         w: 11.9,

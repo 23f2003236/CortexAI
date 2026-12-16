@@ -46,43 +46,52 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const normalizedBody = artifact.type === 'markdown' ? content : `\`\`\`${artifact.type}\n${content}\n\`\`\``;
   const subtitle = `${artifact.type} · version ${artifact.currentVersion}`;
 
-  if (format === 'pdf') {
-    const pdf = await markdownToPdfBuffer({
+  try {
+    if (format === 'pdf') {
+      const pdf = await markdownToPdfBuffer({
+        title: artifact.title,
+        subtitle,
+        sections: [{ body: normalizedBody }],
+      });
+      return new Response(new Uint8Array(pdf), {
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${safeTitle}.pdf"`,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    if (format === 'docx') {
+      const docx = await markdownToDocxBuffer({
+        title: artifact.title,
+        subtitle,
+        sections: [{ body: normalizedBody }],
+      });
+      return new Response(new Uint8Array(docx), {
+        headers: {
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'Content-Disposition': `attachment; filename="${safeTitle}.docx"`,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const pptx = await markdownToPptxBuffer({
       title: artifact.title,
       subtitle,
-      sections: [{ body: normalizedBody }],
+      body: normalizedBody,
     });
-    return new Response(new Uint8Array(pdf), {
+    return new Response(new Uint8Array(pptx), {
       headers: {
-        'Content-Type': 'application/pdf',
-        'Content-Disposition': `attachment; filename="${safeTitle}.pdf"`,
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'Content-Disposition': `attachment; filename="${safeTitle}.pptx"`,
+        'Cache-Control': 'no-store',
       },
     });
+  } catch (err) {
+    console.error(`[artifact download ${format}] failed for ${id}:`, err);
+    const message = err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}`;
+    return Response.json({ error: message }, { status: 500 });
   }
-
-  if (format === 'docx') {
-    const docx = await markdownToDocxBuffer({
-      title: artifact.title,
-      subtitle,
-      sections: [{ body: normalizedBody }],
-    });
-    return new Response(new Uint8Array(docx), {
-      headers: {
-        'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        'Content-Disposition': `attachment; filename="${safeTitle}.docx"`,
-      },
-    });
-  }
-
-  const pptx = await markdownToPptxBuffer({
-    title: artifact.title,
-    subtitle,
-    body: normalizedBody,
-  });
-  return new Response(new Uint8Array(pptx), {
-    headers: {
-      'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      'Content-Disposition': `attachment; filename="${safeTitle}.pptx"`,
-    },
-  });
 }

@@ -307,7 +307,7 @@ export function MessageItem({
     message.artifact ??
     ((message.meta as { artifact?: UiArtifact } | null | undefined)?.artifact ?? null);
   const metaArtifacts = (message.meta as { artifacts?: UiArtifact[] } | null | undefined)?.artifacts;
-  const artifactsList: UiArtifact[] =
+  const rawArtifactsList: UiArtifact[] =
     message.artifacts && message.artifacts.length > 0
       ? message.artifacts
       : Array.isArray(metaArtifacts) && metaArtifacts.length > 0
@@ -315,11 +315,25 @@ export function MessageItem({
         : singleArtifact
           ? [singleArtifact]
           : [];
+  const artifactsList: UiArtifact[] = Array.from(new Map(rawArtifactsList.map((a) => [a.id, a])).values());
 
   const rawContent = message.content;
   const { artifactOpen, artifactClosed, draft: inlineArtMeta } = parseInlineArtifactTag(rawContent);
   const buildingArtifact = Boolean(streaming && artifactOpen !== -1 && !artifactClosed);
-  const unsavedInlineArtifact = Boolean(!streaming && inlineArtMeta && inlineArtMeta.body.length >= 20 && artifactsList.length === 0);
+  const hasSavedMatchingArtifact =
+    Boolean(inlineArtMeta) &&
+    artifactsList.some(
+      (a) =>
+        a.type === inlineArtMeta!.type &&
+        a.title.trim().toLowerCase() === inlineArtMeta!.title.trim().toLowerCase(),
+    );
+  const unsavedInlineArtifact = Boolean(
+    !streaming &&
+      inlineArtMeta &&
+      inlineArtMeta.body.length >= 20 &&
+      artifactsList.length === 0 &&
+      !hasSavedMatchingArtifact,
+  );
   const visibleContent =
     artifactOpen !== -1 && !artifactClosed
       ? rawContent.slice(0, artifactOpen).trim()

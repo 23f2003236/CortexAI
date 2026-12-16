@@ -233,3 +233,111 @@ export function buildKnowledgeContext(retrieved: RetrievedChunk[]): string {
     .map((r, i) => `[K${i + 1}] (file: ${r.fileName}, chunk ${r.idx + 1})\n${r.text}`)
     .join('\n\n---\n\n');
 }
+
+/**
+ * Retrieve shared context across sibling conversations and artifacts inside
+ * the same Project (strictly scoped to `userId` and `projectId`) so new chats
+ * inside a project stay interconnected like Claude Projects.
+ */
+export async function retrieveProjectWorkspaceDigest(
+  projectId: string,
+  currentConversationId: string,
+  userId: string,
+  query: string,
+): Promise<string | null> {
+  const [siblings, projectArtifacts] = await Promise.all([
+    prisma.conversation.findMany({
+      where: {
+        projectId,
+        userId,
+        archived: false,
+        id: { not: currentConversationId },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 10,
+      select: {
+        id: true,
+        title: true,
+        summary: true,
+        updatedAt: true,
+        messages: {
+          orderBy: { createdAt: 'desc' },
+          take: 4,
+          select: { role: true, content: true },
+        },
+      },
+    }),
+    prisma.artifact.findMany({
+      where: { projectId, userId, isTemplate: false },
+      orderBy: { updatedAt: 'desc' },
+      take: 8,
+      select: {
+        id: true,
+        title: true,
+        type: true,
+        currentVersion: true,
+        versions: { orderBy: { version: 'desc' }, take: 1, select: { content: true } },
+      },
+    }),
+  ]);
+
+  const queryTokens = new Set(tokenize(query));
+  const nonEmptySiblings = siblings.filter((c) => c.summary || c.messages.some((m) => m.content.trim().length > 0));
+  if (nonEmptySiblings.length === 0 && projectArtifacts.length === 0) return null;
+
+  const scoreText = (txt: string, recencyRank: number): number => {
+    const base = Math.max(0, 1 - recencyRank * 0.1);
+    if (queryTokens.size === 0) return base;
+    let overlap = 0;
+    for (const tok of new Set(tokenize(txt))) {
+      if (queryTokens.has(tok)) overlap += 1;
+    }
+    return base + overlap * 0.45;
+  };
+
+  const rankedChats = nonEmptySiblings
+    .map((c, idx) => {
+      const turns = [...c.messages].reverse();
+      const digest = c.summary
+        ? c.summary.slice(0, 750)
+        : turns
+            .map((m) => `${m.role === 'user' ? 'User' : 'CORTEX'}: ${m.content.replace(/<cortex[-_]artifact[\s\S]*?<\/cortex[-_]artifact>/gi, '[artifact]').replace(/\s+/g, ' ').slice(0, 320)}`)
+            .join(' | ');
+      return {
+        title: c.title,
+        updated: c.updatedAt.toISOString().slice(0, 10),
+        digest,
+        score: scoreText(`${c.title} ${digest}`, idx),
+      };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 6);
+
+  const parts: string[] = [];
+  if (rankedChats.length > 0) {
+    parts.push(
+      '### Sibling conversations in this project\n' +
+        rankedChats.map((c) => `- **${c.title}** (${c.updated}): ${c.digest}`).join('\n'),
+    );
+  }
+
+  if (projectArtifacts.length > 0) {
+    parts.push(
+      '### Deliverables / artifacts in this project\n' +
+        projectArtifacts
+          .slice(0, 6)
+          .map((a) => {
+            const excerpt = (a.versions[0]?.content ?? '')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 220);
+            return `- **${a.title}** (${a.type}, v${a.currentVersion})${excerpt ? `: ${excerpt}` : ''}`;
+          })
+          .join('\n'),
+    );
+  }
+
+  const combined = parts.join('\n\n');
+  return combined.length > 6000 ? `${combined.slice(0, 5990)}…` : combined;
+}

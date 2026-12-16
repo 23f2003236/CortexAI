@@ -195,8 +195,13 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
   const streamingIdRef = useRef<string | null>(null);
   const loadedRef = useRef<string | null>(null);
   const lastArtifactRef = useRef<{ id: string; title: string; type: string; version: number } | null>(null);
+  const activeArtifactIdRef = useRef<string | null>(null);
   const deltaBufRef = useRef<{ id: string; delta: string; thinking: string } | null>(null);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    activeArtifactIdRef.current = artifact?.id ?? null;
+  }, [artifact?.id]);
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = messagesRef.current;
@@ -526,7 +531,7 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
                   toast(
                     readyList.length > 1
                       ? `${readyList.length} artifacts created`
-                      : `Artifact created: ${primary.title}`,
+                      : `Artifact: ${primary.title}`,
                     "success",
                   );
                 }
@@ -580,35 +585,42 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
             : ev.artifact
               ? [ev.artifact as { id: string; title: string; type: string; version: number }]
               : [];
-          if (doneArtifacts.length > 0 && lastArtifactRef.current?.id !== doneArtifacts[0].id) {
+          if (doneArtifacts.length > 0) {
             const primary = doneArtifacts[0];
-            lastArtifactRef.current = primary;
-            upsertMessage(assistantId, { artifact: primary, artifacts: doneArtifacts });
-            setConversationArtifacts((prev) => {
-              const added = doneArtifacts
-                .filter((info) => !prev.some((a) => a.id === info.id))
-                .map((info) => ({ ...info, currentVersion: info.version, updatedAt: new Date().toISOString() }));
-              return added.length > 0 ? [...added, ...prev] : prev;
-            });
-            fetch(`/api/artifacts/${primary.id}`)
-              .then((r) => r.json())
-              .then((d) => {
-                if (d.artifact) {
-                  setArtifact({
-                    ...d.artifact,
-                    content: d.artifact.versions?.[0]?.content ?? "",
-                    versions: d.artifact.versions,
-                    hasActiveShare: d.hasActiveShare,
-                  });
-                  toast(
-                    doneArtifacts.length > 1
-                      ? `${doneArtifacts.length} artifacts created`
-                      : `Artifact created: ${primary.title}`,
-                    "success",
-                  );
+            const changedId = lastArtifactRef.current?.id !== primary.id;
+            const refreshedSame = Boolean(ev.continued) || activeArtifactIdRef.current === primary.id;
+            if (changedId || refreshedSame) {
+              lastArtifactRef.current = primary;
+              upsertMessage(assistantId, { artifact: primary, artifacts: doneArtifacts });
+              setConversationArtifacts((prev) => {
+                const merged = new Map(prev.map((a) => [a.id, a]));
+                for (const info of doneArtifacts) {
+                  merged.set(info.id, { ...info, currentVersion: info.version, updatedAt: new Date().toISOString() });
                 }
-              })
-              .catch(() => {});
+                return Array.from(merged.values());
+              });
+              fetch(`/api/artifacts/${primary.id}`)
+                .then((r) => r.json())
+                .then((d) => {
+                  if (d.artifact) {
+                    setArtifact({
+                      ...d.artifact,
+                      content: d.artifact.versions?.[0]?.content ?? "",
+                      versions: d.artifact.versions,
+                      hasActiveShare: d.hasActiveShare,
+                    });
+                    if (changedId) {
+                      toast(
+                        doneArtifacts.length > 1
+                          ? `${doneArtifacts.length} artifacts created`
+                          : `Artifact created: ${primary.title}`,
+                        "success",
+                      );
+                    }
+                  }
+                })
+                .catch(() => {});
+            }
           }
         }
       };
@@ -832,6 +844,12 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
               setMessages(serverMsgs);
               setNextCursor(d.nextCursor ?? null);
               setExistingImageCount((d.messages ?? []).flatMap((m: { attachments?: Array<{ kind: string }> }) => (m.attachments ?? []).filter((a: { kind: string }) => a.kind === "image")).length);
+              fetch(`/api/artifacts?conversationId=${encodeURIComponent(targetConvId)}&limit=30`)
+                .then((r) => (r.ok ? r.json() : null))
+                .then((ad) => {
+                  if (ad?.artifacts) setConversationArtifacts(ad.artifacts);
+                })
+                .catch(() => {});
             } else if (sawError) {
               // leave streamed content visible
             }
@@ -891,13 +909,36 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
           upsertMessage(messageId, { stopped: true, truncated: false });
         } else if (!sawError) {
           // Sync the authoritative final content (including artifact metadata).
-          const res = await fetch(`/api/conversations/${convId}?limit=100`);
+          const [res, artRes] = await Promise.all([
+            fetch(`/api/conversations/${convId}?limit=100`),
+            fetch(`/api/artifacts?conversationId=${encodeURIComponent(convId)}&limit=30`),
+          ]);
+          if (artRes.ok) {
+            const ad = await artRes.json().catch(() => null);
+            if (ad?.artifacts) setConversationArtifacts(ad.artifacts);
+          }
           if (res.ok) {
             const data = await res.json();
             const persisted = (data.messages ?? []).find((m: { id?: string }) => m.id === messageId);
             if (persisted) {
               const mapped = mapServerMessage(persisted);
               setMessages((prev) => prev.map((m) => (m.id === messageId ? mapped : m)));
+              const updatedId = mapped.artifacts?.[0]?.id ?? mapped.artifact?.id;
+              if (updatedId && activeArtifactIdRef.current === updatedId) {
+                fetch(`/api/artifacts/${updatedId}`)
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((d) => {
+                    if (d?.artifact) {
+                      setArtifact({
+                        ...d.artifact,
+                        content: d.artifact.versions?.[0]?.content ?? "",
+                        versions: d.artifact.versions,
+                        hasActiveShare: d.hasActiveShare,
+                      });
+                    }
+                  })
+                  .catch(() => {});
+              }
             }
           }
         }
@@ -1154,17 +1195,25 @@ export function ConversationView({ mode, conversation, initialMessages = [], ini
     );
   }, [messages, handleSend, effort, model]);
 
-  const shownArtifactIds = new Set(
-    messages
-      .flatMap((m) => [
-        m.artifact?.id,
-        ...(m.artifacts?.map((a) => a.id) ?? []),
-        (m.meta as { artifact?: { id?: string } } | null | undefined)?.artifact?.id,
-        ...((m.meta as { artifacts?: Array<{ id?: string }> } | null | undefined)?.artifacts?.map((a) => a.id) ?? []),
-      ])
-      .filter(Boolean),
+  const shownArtifacts = messages.flatMap((m) => [
+    ...(m.artifact ? [m.artifact] : []),
+    ...(m.artifacts ?? []),
+    ...((m.meta as { artifact?: { id?: string; title?: string; type?: string } } | null | undefined)?.artifact
+      ? [(m.meta as { artifact: { id?: string; title?: string; type?: string } }).artifact]
+      : []),
+    ...((m.meta as { artifacts?: Array<{ id?: string; title?: string; type?: string }> } | null | undefined)?.artifacts ?? []),
+  ]);
+  const shownArtifactIds = new Set(shownArtifacts.map((a) => a.id).filter(Boolean));
+  const shownArtifactKeys = new Set(
+    shownArtifacts
+      .filter((a) => a.title && a.type)
+      .map((a) => `${String(a.type).toLowerCase()}:${String(a.title).trim().replace(/\s+/g, " ").toLowerCase()}`),
   );
-  const orphanArtifacts = conversationArtifacts.filter((a) => !shownArtifactIds.has(a.id));
+  const orphanArtifacts = conversationArtifacts.filter((a) => {
+    if (shownArtifactIds.has(a.id)) return false;
+    const key = `${a.type.toLowerCase()}:${a.title.trim().replace(/\s+/g, " ").toLowerCase()}`;
+    return !shownArtifactKeys.has(key);
+  });
   const disclaimer = "CORTEX is an AI and can make mistakes.";
 
   // Monotonic context usage across turns & reloads: always pinned to the
